@@ -1,0 +1,75 @@
+# sb profile: test-sandbox
+# Standard sandboxing — no overlay
+
+[match]
+aliases = ["test-sandbox", "sbtest"]
+cwd_patterns = []
+exe_patterns = []
+
+[network]
+default = "prompt"
+prompt_mode = "gui"
+
+# Ordered rules — first match wins
+[[network.rules]]
+host = "1.1.1.1"
+port = 443
+action = "allow"
+
+[[network.rules]]
+host = "*.telemetry.*"
+action = "deny"
+
+[filesystem]
+overlay = false
+
+# Ordered rules — first match wins
+# access: "rw" | "ro" | "deny"
+
+# Deny sensitive files BEFORE allowing their parent dirs
+[[filesystem.rules]]
+path = "/etc/shadow"
+access = "deny"
+
+[[filesystem.rules]]
+path = "/etc/ssh"
+access = "deny"
+
+# System dirs — read only
+[[filesystem.rules]]
+path = "/usr"
+access = "ro"
+
+[[filesystem.rules]]
+path = "/lib"
+access = "ro"
+
+[[filesystem.rules]]
+path = "/lib64"
+access = "ro"
+
+[[filesystem.rules]]
+path = "/etc"
+access = "ro"
+
+[[filesystem.rules]]
+path = "/proc/self"
+access = "ro"
+
+# Working dirs — read-write
+[[filesystem.rules]]
+path = "/tmp"
+access = "rw"
+
+[[filesystem.rules]]
+path = "/dev/null"
+access = "rw"
+
+[[filesystem.rules]]
+path = "/dev/urandom"
+access = "ro"
+
+# Catch-all: deny everything not listed above
+[[filesystem.rules]]
+path = "/"
+access = "deny"

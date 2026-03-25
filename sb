@@ -1,0 +1,516 @@
+#!/usr/bin/env python3
+"""
+sb - Sandbox launcher for untrusted programs.
+
+Usage:
+    sb [options] COMMAND [ARGS...]
+    sb manage {list|create|edit|test|log} [PROFILE_NAME]
+
+Architecture:
+    - OverlayFS for filesystem write capture (root, then drop privs)
+    - Landlock for filesystem read restrictions
+    - seccomp-notify for network syscall interception with pause-and-prompt
+    - Ordered rule system (first match wins) for fs policy
+
+Requires: Linux 5.13+, Python 3.11+
+"""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+PROFILE_DIR = Path(os.environ.get("SB_PROFILE_DIR",
+                   Path.home() / ".config" / "sb" / "profiles"))
+LOG_DIR = Path(os.environ.get("SB_LOG_DIR",
+               Path.home() / ".local" / "share" / "sb" / "logs"))
+OVERLAY_BASE = Path(os.environ.get("SB_OVERLAY_DIR",
+                    Path.home() / ".local" / "share" / "sb" / "overlays"))
+SUPERVISOR_PATH = Path(__file__).parent / "sb-supervisor"
+
+
+# ---------------------------------------------------------------------------
+# Target exe resolution
+# ---------------------------------------------------------------------------
+
+def resolve_target_exes(exe_arg: str) -> list[str]:
+    """
+    Resolve the target exe to one or more canonical paths for profile matching.
+    A relative-or-bare command might resolve to multiple paths (which, realpath).
+    """
+    targets = []
+
+    if exe_arg.startswith("/"):
+        # Absolute path
+        targets.append(exe_arg)
+        rp = os.path.realpath(exe_arg)
+        if rp != exe_arg:
+            targets.append(rp)
+    elif "/" not in exe_arg:
+        # Bare command name — resolve via PATH
+        resolved = shutil.which(exe_arg)
+        if resolved:
+            targets.append(resolved)
+            rp = os.path.realpath(resolved)
+            if rp != resolved:
+                targets.append(rp)
+        else:
+            # Can't resolve — profile matching will rely on name/cwd only
+            pass
+    else:
+        # Relative path with directory component
+        abspath = os.path.abspath(exe_arg)
+        targets.append(abspath)
+        rp = os.path.realpath(abspath)
+        if rp != abspath:
+            targets.append(rp)
+
+    return targets
+
+
+# ---------------------------------------------------------------------------
+# Profile matching
+# ---------------------------------------------------------------------------
+
+def find_profile_by_name(name: str) -> Path | None:
+    """Find a profile by explicit name or alias."""
+    for p in PROFILE_DIR.glob("*.toml"):
+        try:
+            with open(p, "rb") as f:
+                conf = tomllib.load(f)
+            if p.stem == name:
+                return p
+            for alias in conf.get("match", {}).get("aliases", []):
+                if alias == name:
+                    return p
+        except Exception:
+            continue
+    return None
+
+
+def find_profiles_auto(exe_targets: list[str], cwd: str) -> list[tuple[Path, str]]:
+    """
+    Find profiles matching by exe or cwd patterns.
+    Returns list of (profile_path, match_reason) tuples.
+    """
+    matches = []
+    for p in PROFILE_DIR.glob("*.toml"):
+        try:
+            with open(p, "rb") as f:
+                conf = tomllib.load(f)
+        except Exception:
+            continue
+
+        match_conf = conf.get("match", {})
+
+        # Check exe patterns
+        for pat in match_conf.get("exe_patterns", []):
+            for t in exe_targets:
+                if re.search(pat, t):
+                    matches.append((p, f"exe '{t}' matched pattern '{pat}'"))
+                    break
+            else:
+                continue
+            break
+
+        # Check cwd patterns
+        for pat in match_conf.get("cwd_patterns", []):
+            if re.search(pat, cwd):
+                matches.append((p, f"cwd '{cwd}' matched pattern '{pat}'"))
+                break
+
+    # Deduplicate (same profile matched by both exe and cwd)
+    seen = set()
+    deduped = []
+    for path, reason in matches:
+        if path not in seen:
+            seen.add(path)
+            deduped.append((path, reason))
+    return deduped
+
+
+def load_profile(path: Path) -> dict:
+    """Load and validate a profile."""
+    with open(path, "rb") as f:
+        conf = tomllib.load(f)
+
+    # Ensure required sections exist with defaults
+    conf.setdefault("match", {})
+    conf["match"].setdefault("aliases", [])
+    conf["match"].setdefault("cwd_patterns", [])
+    conf["match"].setdefault("exe_patterns", [])
+
+    conf.setdefault("network", {})
+    conf["network"].setdefault("default", "prompt")
+    conf["network"].setdefault("prompt_mode", "gui")
+    conf["network"].setdefault("rules", [])
+
+    conf.setdefault("filesystem", {})
+    conf["filesystem"].setdefault("rules", [])
+    conf["filesystem"].setdefault("overlay", False)
+    conf["filesystem"].setdefault("overlay_commit", "ask")  # ask, never, auto
+
+    return conf
+
+
+# ---------------------------------------------------------------------------
+# Profile resolution with user feedback
+# ---------------------------------------------------------------------------
+
+def resolve_profile(args) -> tuple[dict, Path | None]:
+    """
+    Resolve which profile to use.
+    Returns (config_dict, profile_path_or_None).
+    """
+    if args.profile:
+        path = find_profile_by_name(args.profile)
+        if not path:
+            print(f"sb: profile '{args.profile}' not found in {PROFILE_DIR}",
+                  file=sys.stderr)
+            sys.exit(1)
+        return load_profile(path), path
+
+    # Auto-detect
+    exe_targets = resolve_target_exes(args.command[0])
+    cwd = os.getcwd()
+    matches = find_profiles_auto(exe_targets, cwd)
+
+    if len(matches) == 0:
+        return _default_profile(), None
+    elif len(matches) == 1:
+        path, reason = matches[0]
+        print(f"sb: auto-selected profile '{path.stem}' ({reason})",
+              file=sys.stderr)
+        if not args.force:
+            print(f"sb: use --force to skip confirmation, "
+                  f"or --profile to be explicit", file=sys.stderr)
+            try:
+                resp = input("sb: proceed? [Y/n] ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                sys.exit(1)
+            if resp and resp != "y":
+                sys.exit(0)
+        return load_profile(path), path
+    else:
+        print(f"sb: multiple profiles match:", file=sys.stderr)
+        for i, (path, reason) in enumerate(matches):
+            print(f"  [{i+1}] {path.stem} — {reason}", file=sys.stderr)
+        print(f"sb: use --profile NAME to select one", file=sys.stderr)
+        sys.exit(1)
+
+
+def _default_profile() -> dict:
+    """Restrictive default when no profile matches."""
+    return {
+        "match": {},
+        "network": {
+            "default": "prompt",
+            "prompt_mode": "gui",
+            "rules": [],
+        },
+        "filesystem": {
+            "rules": [
+                {"path": "/usr", "access": "ro"},
+                {"path": "/lib", "access": "ro"},
+                {"path": "/lib64", "access": "ro"},
+                {"path": "/etc", "access": "ro"},
+                {"path": "/proc/self", "access": "ro"},
+                {"path": "/dev/null", "access": "rw"},
+                {"path": "/dev/urandom", "access": "ro"},
+                {"path": "/tmp", "access": "rw"},
+                {"path": "/", "access": "deny"},
+            ],
+            "overlay": False,
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Build supervisor config
+# ---------------------------------------------------------------------------
+
+def build_supervisor_config(profile: dict, args, profile_path: Path | None) -> dict:
+    prompt_mode = ("gui" if args.gui else
+                   "tui" if args.tui else
+                   profile["network"].get("prompt_mode", "gui"))
+
+    overlay_enabled = profile["filesystem"].get("overlay", False)
+    if args.overlay:
+        overlay_enabled = True
+    if args.no_overlay:
+        overlay_enabled = False
+
+    return {
+        "network": {
+            "default": ("log-and-deny" if args.log_only
+                        else profile["network"]["default"]),
+            "prompt_mode": prompt_mode,
+            "rules": profile["network"]["rules"],
+        },
+        "filesystem": {
+            "rules": profile["filesystem"]["rules"],
+            "overlay": overlay_enabled,
+            "overlay_commit": profile["filesystem"].get("overlay_commit", "ask"),
+        },
+        "command": args.command,
+        "dry_run": args.dry_run,
+        "log_dir": str(LOG_DIR),
+        "overlay_base": str(OVERLAY_BASE),
+        "profile_path": str(profile_path) if profile_path else None,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+def cmd_run(args):
+    """Run a command under sandbox."""
+    profile, profile_path = resolve_profile(args)
+    config = build_supervisor_config(profile, args, profile_path)
+
+    if args.dry_run:
+        print("sb: dry-run — would launch with config:")
+        print(json.dumps(config, indent=2))
+        return
+
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+
+    config_json = json.dumps(config)
+    os.execvp(sys.executable, [
+        sys.executable, str(SUPERVISOR_PATH),
+        "--config", config_json,
+    ])
+
+
+def cmd_manage(args):
+    """Profile management."""
+    PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+
+    if args.manage_action == "list":
+        profiles = sorted(PROFILE_DIR.glob("*.toml"))
+        if not profiles:
+            print(f"No profiles in {PROFILE_DIR}")
+            return
+        for p in profiles:
+            try:
+                with open(p, "rb") as f:
+                    conf = tomllib.load(f)
+                aliases = conf.get("match", {}).get("aliases", [])
+                net_default = conf.get("network", {}).get("default", "prompt")
+                fs_overlay = conf.get("filesystem", {}).get("overlay", False)
+                alias_str = f" (aliases: {', '.join(aliases)})" if aliases else ""
+                overlay_str = " [overlay]" if fs_overlay else ""
+                print(f"  {p.stem}{alias_str}  net={net_default}{overlay_str}")
+            except Exception as e:
+                print(f"  {p.stem}  [error: {e}]")
+
+    elif args.manage_action == "create":
+        name = args.manage_name
+        if not name:
+            print("sb manage create: need a profile name", file=sys.stderr)
+            sys.exit(1)
+        path = PROFILE_DIR / f"{name}.toml"
+        if path.exists():
+            print(f"Profile '{name}' already exists at {path}", file=sys.stderr)
+            sys.exit(1)
+        path.write_text(TEMPLATE_PROFILE.format(name=name))
+        print(f"Created: {path}")
+        editor = os.environ.get("EDITOR", "nano")
+        subprocess.run([editor, str(path)])
+
+    elif args.manage_action == "edit":
+        name = args.manage_name
+        if not name:
+            print("sb manage edit: need a profile name", file=sys.stderr)
+            sys.exit(1)
+        path = find_profile_by_name(name)
+        if not path:
+            print(f"Profile '{name}' not found", file=sys.stderr)
+            sys.exit(1)
+        editor = os.environ.get("EDITOR", "nano")
+        subprocess.run([editor, str(path)])
+
+    elif args.manage_action == "test":
+        name = args.manage_name
+        if not name:
+            print("sb manage test: need a profile name", file=sys.stderr)
+            sys.exit(1)
+        path = find_profile_by_name(name)
+        if not path:
+            print(f"Profile '{name}' not found", file=sys.stderr)
+            sys.exit(1)
+        profile = load_profile(path)
+        print(f"Profile '{name}' loaded OK from {path}")
+        print(json.dumps(profile, indent=2))
+
+    elif args.manage_action == "log":
+        # Show recent logs
+        name = args.manage_name  # optional filter
+        logs = sorted(LOG_DIR.glob("sb-*.jsonl"), reverse=True)
+        if not logs:
+            print(f"No logs in {LOG_DIR}")
+            return
+        # Show last 5 log files or filter by profile
+        for lf in logs[:5]:
+            print(f"\n--- {lf.name} ---")
+            try:
+                with open(lf) as f:
+                    for line in f:
+                        entry = json.loads(line)
+                        action = entry.get("action", "?")
+                        syscall = entry.get("syscall", "?")
+                        addr = entry.get("addr", {})
+                        host = addr.get("host", "?")
+                        port = addr.get("port", "?")
+                        marker = "✓" if action == "allow" else "✗"
+                        print(f"  {marker} {action:6s} {syscall:10s} "
+                              f"{host}:{port}")
+            except Exception as e:
+                print(f"  [error reading: {e}]")
+
+
+TEMPLATE_PROFILE = """\
+# sb profile: {name}
+
+[match]
+aliases = ["{name}"]
+# Auto-match by working directory or executable path.
+# These are regex patterns; first profile to match wins.
+cwd_patterns = []
+exe_patterns = []
+
+[network]
+# What to do when no rule matches:
+#   "prompt"        — pause the syscall, ask the user (gui or tui)
+#   "deny"          — silently deny
+#   "allow"         — silently allow
+#   "log-and-deny"  — deny and log (no prompt)
+#   "log-and-allow" — allow and log (no prompt)
+default = "prompt"
+prompt_mode = "gui"   # "gui" (yad/zenity) or "tui" (terminal)
+
+# Network rules — first match wins.
+# action: "allow" | "deny"
+# persist: "forever" | "session" | "once" (only meaningful when added via prompt)
+#
+# [[network.rules]]
+# host = "api.example.com"    # glob patterns supported
+# port = 443                  # omit to match any port
+# action = "allow"
+#
+# [[network.rules]]
+# host = "*.telemetry.*"
+# action = "deny"
+
+[filesystem]
+# OverlayFS: capture all writes in a scratch layer.
+# The real filesystem is never modified. After exit, you can
+# inspect, commit, or discard the writes.
+# Requires: root (sb will escalate for mount, then drop privs)
+overlay = false
+overlay_commit = "ask"  # "ask" | "never" | "auto"
+
+# Filesystem rules — ordered, first match wins.
+# access: "rw" | "ro" | "wo" | "deny"
+#
+# Landlock enforces ro/deny. OverlayFS captures writes.
+# If overlay=true, "rw" paths go through the overlay (writes are captured).
+# If overlay=false, "rw" paths get real write access via Landlock.
+#
+# IMPORTANT: end with a deny-all rule to whitelist mode.
+# Without it, unlisted paths get kernel default (allowed).
+
+[[filesystem.rules]]
+path = "/usr"
+access = "ro"
+
+[[filesystem.rules]]
+path = "/lib"
+access = "ro"
+
+[[filesystem.rules]]
+path = "/lib64"
+access = "ro"
+
+[[filesystem.rules]]
+path = "/etc"
+access = "ro"
+
+[[filesystem.rules]]
+path = "/proc/self"
+access = "ro"
+
+[[filesystem.rules]]
+path = "/dev/null"
+access = "rw"
+
+[[filesystem.rules]]
+path = "/dev/urandom"
+access = "ro"
+
+[[filesystem.rules]]
+path = "/tmp"
+access = "rw"
+
+# Catch-all: deny everything else
+[[filesystem.rules]]
+path = "/"
+access = "deny"
+"""
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "manage":
+        manage_parser = argparse.ArgumentParser(prog="sb manage")
+        manage_parser.add_argument("manage_action",
+                                   choices=["list", "create", "edit", "test", "log"])
+        manage_parser.add_argument("manage_name", nargs="?")
+        args = manage_parser.parse_args(sys.argv[2:])
+        cmd_manage(args)
+        return
+
+    parser = argparse.ArgumentParser(
+        prog="sb",
+        description="Sandbox launcher for untrusted programs",
+        usage=("sb [--profile NAME] [--gui|--tui] [--overlay|--no-overlay] "
+               "[--dry-run] [--log-only] [--force] COMMAND [ARGS...]\n"
+               "       sb manage {list|create|edit|test|log} [NAME]"),
+    )
+    parser.add_argument("--profile", "-p", help="Profile name or alias")
+    parser.add_argument("--gui", action="store_true", help="Force GUI prompts")
+    parser.add_argument("--tui", action="store_true", help="Force TUI prompts")
+    parser.add_argument("--overlay", action="store_true",
+                        help="Force overlayfs for writes")
+    parser.add_argument("--no-overlay", action="store_true",
+                        help="Disable overlayfs even if profile enables it")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="Show config without running")
+    parser.add_argument("--log-only", action="store_true",
+                        help="Log violations, no prompts")
+    parser.add_argument("--force", "-f", action="store_true",
+                        help="Skip auto-profile confirmation prompt")
+    parser.add_argument("command", nargs=argparse.REMAINDER,
+                        help="Command to sandbox")
+
+    args = parser.parse_args()
+
+    if args.command:
+        if args.command and args.command[0] == "--":
+            args.command = args.command[1:]
+        cmd_run(args)
+    else:
+        parser.print_help()
+
+
+if __name__ == "__main__":
+    main()

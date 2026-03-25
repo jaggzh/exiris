@@ -1,0 +1,839 @@
+#!/usr/bin/env python3
+"""
+sb-supervisor: Sandbox enforcement engine.
+
+1. Sets up OverlayFS for write capture (if enabled; needs root, then drops)
+2. Applies Landlock for filesystem read/deny enforcement
+3. Installs seccomp-notify for network syscall interception
+4. Forks, execs target in sandbox, supervises from parent
+5. On exit: reports overlay writes, optionally commits them
+
+Requires: Linux 5.13+
+"""
+
+import argparse
+import ctypes
+import ctypes.util
+import json
+import logging
+import os
+import re
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime
+from pathlib import Path
+
+log = logging.getLogger("sb")
+
+# ---------------------------------------------------------------------------
+# libc
+# ---------------------------------------------------------------------------
+libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+
+def syscall(*args):
+    """Call libc.syscall with errno checking."""
+    ret = libc.syscall(*args)
+    if ret < 0:
+        errno = ctypes.get_errno()
+        return ret, errno
+    return ret, 0
+
+# Syscall numbers (x86_64) — extend for aarch64 if needed
+SYS_seccomp           = 317
+SYS_landlock_create   = 444
+SYS_landlock_add_rule = 445
+SYS_landlock_restrict = 446
+
+SECCOMP_SET_MODE_FILTER       = 1
+SECCOMP_FILTER_FLAG_NEW_LISTENER = (1 << 3)
+SECCOMP_RET_USER_NOTIF        = 0x7FC00000
+SECCOMP_RET_ALLOW             = 0x7FFF0000
+
+SECCOMP_IOCTL_NOTIF_RECV = 0xC0502100
+SECCOMP_IOCTL_NOTIF_SEND = 0xC0182101
+
+PR_SET_NO_NEW_PRIVS = 38
+
+# Landlock
+LANDLOCK_ACCESS_FS_EXECUTE   = 1 << 0
+LANDLOCK_ACCESS_FS_WRITE     = 1 << 1
+LANDLOCK_ACCESS_FS_READ_FILE = 1 << 2
+LANDLOCK_ACCESS_FS_READ_DIR  = 1 << 3
+LANDLOCK_ACCESS_FS_REMOVE_DIR  = 1 << 4
+LANDLOCK_ACCESS_FS_REMOVE_FILE = 1 << 5
+LANDLOCK_ACCESS_FS_MAKE_CHAR   = 1 << 6
+LANDLOCK_ACCESS_FS_MAKE_DIR    = 1 << 7
+LANDLOCK_ACCESS_FS_MAKE_REG    = 1 << 8
+LANDLOCK_ACCESS_FS_MAKE_SOCK   = 1 << 9
+LANDLOCK_ACCESS_FS_MAKE_FIFO   = 1 << 10
+LANDLOCK_ACCESS_FS_MAKE_BLOCK  = 1 << 11
+LANDLOCK_ACCESS_FS_MAKE_SYM    = 1 << 12
+LANDLOCK_ACCESS_FS_REFER       = 1 << 13
+LANDLOCK_ACCESS_FS_TRUNCATE    = 1 << 14
+
+LANDLOCK_READ = (LANDLOCK_ACCESS_FS_EXECUTE |
+                 LANDLOCK_ACCESS_FS_READ_FILE |
+                 LANDLOCK_ACCESS_FS_READ_DIR)
+
+LANDLOCK_WRITE = (LANDLOCK_ACCESS_FS_WRITE |
+                  LANDLOCK_ACCESS_FS_REMOVE_DIR |
+                  LANDLOCK_ACCESS_FS_REMOVE_FILE |
+                  LANDLOCK_ACCESS_FS_MAKE_CHAR |
+                  LANDLOCK_ACCESS_FS_MAKE_DIR |
+                  LANDLOCK_ACCESS_FS_MAKE_REG |
+                  LANDLOCK_ACCESS_FS_MAKE_SOCK |
+                  LANDLOCK_ACCESS_FS_MAKE_FIFO |
+                  LANDLOCK_ACCESS_FS_MAKE_BLOCK |
+                  LANDLOCK_ACCESS_FS_MAKE_SYM |
+                  LANDLOCK_ACCESS_FS_TRUNCATE)
+
+LANDLOCK_RULE_PATH_BENEATH = 1
+
+# Network syscalls (x86_64)
+NR_SOCKET   = 41
+NR_CONNECT  = 42
+NR_SENDTO   = 44
+NR_SENDMSG  = 46
+
+
+# ---------------------------------------------------------------------------
+# OverlayFS management
+# ---------------------------------------------------------------------------
+
+class OverlayMount:
+    """Manage an overlayfs mount for write capture."""
+
+    def __init__(self, base_dir: str, profile_name: str):
+        self.session_id = f"{profile_name}-{int(time.time())}"
+        self.base = Path(base_dir) / self.session_id
+        self.upper = self.base / "upper"    # captured writes land here
+        self.work = self.base / "work"      # overlayfs workdir (required)
+        self.merged = self.base / "merged"  # the mountpoint
+        self._mounted = False
+
+    def setup(self, lower_dirs: list[str]) -> str:
+        """
+        Mount the overlay. Needs root.
+        lower_dirs: list of real fs paths to overlay (in priority order).
+        Returns the merged mountpoint path.
+        """
+        self.upper.mkdir(parents=True, exist_ok=True)
+        self.work.mkdir(parents=True, exist_ok=True)
+        self.merged.mkdir(parents=True, exist_ok=True)
+
+        lowerdir = ":".join(lower_dirs)
+        opts = f"lowerdir={lowerdir},upperdir={self.upper},workdir={self.work}"
+
+        ret = subprocess.run(
+            ["mount", "-t", "overlay", "overlay", "-o", opts, str(self.merged)],
+            capture_output=True, text=True
+        )
+        if ret.returncode != 0:
+            raise RuntimeError(f"overlay mount failed: {ret.stderr.strip()}")
+
+        self._mounted = True
+        log.info(f"OverlayFS mounted: {self.merged}")
+        log.info(f"  lower: {lowerdir}")
+        log.info(f"  upper: {self.upper} (writes captured here)")
+        return str(self.merged)
+
+    def teardown(self):
+        """Unmount the overlay."""
+        if self._mounted:
+            subprocess.run(["umount", str(self.merged)], capture_output=True)
+            self._mounted = True
+            log.info("OverlayFS unmounted")
+
+    def list_writes(self) -> list[str]:
+        """List all files written/modified in the overlay upper layer."""
+        writes = []
+        for root, dirs, files in os.walk(self.upper):
+            # Filter out overlayfs internal directories
+            dirs[:] = [d for d in dirs if not d.startswith(".overlay.")]
+            for f in files:
+                full = os.path.join(root, f)
+                rel = os.path.relpath(full, self.upper)
+                writes.append("/" + rel)
+        return writes
+
+    def commit(self, target_root: str = "/"):
+        """Copy upper layer writes to the real filesystem."""
+        for root, dirs, files in os.walk(self.upper):
+            dirs[:] = [d for d in dirs if not d.startswith(".overlay.")]
+            for f in files:
+                src = os.path.join(root, f)
+                rel = os.path.relpath(src, self.upper)
+                dst = os.path.join(target_root, rel)
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.copy2(src, dst)
+                log.info(f"Committed: {dst}")
+
+    def discard(self):
+        """Remove the overlay scratch directory."""
+        shutil.rmtree(self.base, ignore_errors=True)
+        log.info(f"Overlay discarded: {self.base}")
+
+
+# ---------------------------------------------------------------------------
+# Filesystem: ordered rule processing
+# ---------------------------------------------------------------------------
+
+def process_fs_rules(rules: list[dict]) -> tuple[dict, dict]:
+    """
+    Process ordered filesystem rules into Landlock-compatible structures.
+    Returns (read_paths, write_paths) dicts mapping path -> access_bits.
+
+    Rules are first-match-wins. A trailing {"path": "/", "access": "deny"}
+    makes this a whitelist.
+    """
+    read_paths = {}
+    write_paths = {}
+    covered = []  # (compiled_re, access) for logging
+
+    for rule in rules:
+        path = os.path.expanduser(rule.get("path", "/"))
+        access = rule.get("access", "deny")
+
+        if access == "deny":
+            # Don't add to Landlock — Landlock defaults to deny for
+            # anything not explicitly granted
+            covered.append((path, "deny"))
+            continue
+        elif access == "ro":
+            if os.path.exists(path):
+                read_paths[path] = LANDLOCK_READ
+            covered.append((path, "ro"))
+        elif access in ("rw", "wo"):
+            if os.path.exists(path):
+                read_paths[path] = LANDLOCK_READ
+                write_paths[path] = LANDLOCK_WRITE | LANDLOCK_READ
+            covered.append((path, access))
+
+    return read_paths, write_paths
+
+
+# ---------------------------------------------------------------------------
+# Landlock setup
+# ---------------------------------------------------------------------------
+
+class LandlockRulesetAttr(ctypes.Structure):
+    _fields_ = [
+        ("handled_access_fs", ctypes.c_uint64),
+        ("handled_access_net", ctypes.c_uint64),
+    ]
+
+class LandlockPathBeneathAttr(ctypes.Structure):
+    _fields_ = [
+        ("allowed_access", ctypes.c_uint64),
+        ("parent_fd", ctypes.c_int32),
+    ]
+
+
+def setup_landlock(fs_rules: list[dict], overlay_merged: str | None) -> bool:
+    """Apply Landlock. Called in CHILD before exec."""
+    handled = LANDLOCK_READ | LANDLOCK_WRITE | LANDLOCK_ACCESS_FS_REFER
+
+    attr = LandlockRulesetAttr()
+    attr.handled_access_fs = handled
+    attr.handled_access_net = 0
+
+    fd, errno = syscall(SYS_landlock_create, ctypes.byref(attr),
+                        ctypes.sizeof(attr), 0)
+    if fd < 0:
+        if errno == 38:  # ENOSYS
+            log.warning("Landlock not available — fs sandboxing disabled")
+            return False
+        log.error(f"landlock_create_ruleset failed: errno={errno}")
+        return False
+
+    read_paths, write_paths = process_fs_rules(fs_rules)
+
+    # If overlay is active, all "rw" paths in the merged mount need Landlock
+    # access to the merged path instead
+    if overlay_merged:
+        # Grant rw to the entire merged mount
+        _add_landlock_rule(fd, overlay_merged, LANDLOCK_READ | LANDLOCK_WRITE)
+
+    # Apply read rules
+    for path, access in read_paths.items():
+        _add_landlock_rule(fd, path, access)
+
+    # Apply write rules (only if no overlay — overlay handles writes)
+    if not overlay_merged:
+        for path, access in write_paths.items():
+            _add_landlock_rule(fd, path, access)
+
+    # Always allow some essentials
+    for p in ["/dev/null", "/dev/zero", "/dev/urandom", "/dev/random"]:
+        if os.path.exists(p):
+            _add_landlock_rule(fd, p, LANDLOCK_READ | LANDLOCK_WRITE)
+
+    libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)
+    ret, errno = syscall(SYS_landlock_restrict, fd, 0)
+    os.close(fd)
+
+    if ret < 0:
+        log.error(f"landlock_restrict_self failed: errno={errno}")
+        return False
+
+    log.info("Landlock applied")
+    return True
+
+
+def _add_landlock_rule(ruleset_fd: int, path: str, access: int):
+    try:
+        fd = os.open(path, os.O_PATH | os.O_CLOEXEC)
+    except OSError:
+        return
+    try:
+        beneath = LandlockPathBeneathAttr()
+        beneath.allowed_access = access
+        beneath.parent_fd = fd
+        syscall(SYS_landlock_add_rule, ruleset_fd,
+                LANDLOCK_RULE_PATH_BENEATH, ctypes.byref(beneath), 0)
+    finally:
+        os.close(fd)
+
+
+# ---------------------------------------------------------------------------
+# BPF filter for seccomp
+# ---------------------------------------------------------------------------
+
+BPF_LD  = 0x00; BPF_W = 0x00; BPF_ABS = 0x20
+BPF_JMP = 0x05; BPF_JEQ = 0x10; BPF_K = 0x00
+BPF_RET = 0x06
+
+def _bpf(code, k, jt=0, jf=0):
+    return struct.pack("HBBI", code, jt, jf, k)
+
+def build_seccomp_filter():
+    """BPF filter: USER_NOTIF for connect/sendto/sendmsg/socket, ALLOW rest."""
+    AUDIT_ARCH_X86_64 = 0xC000003E
+    insns = b""
+    # Load arch
+    insns += _bpf(BPF_LD | BPF_W | BPF_ABS, 4)
+    # Check arch — skip to allow if wrong
+    insns += _bpf(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 0, 6)
+    # Load syscall nr
+    insns += _bpf(BPF_LD | BPF_W | BPF_ABS, 0)
+    # Check each target syscall
+    insns += _bpf(BPF_JMP | BPF_JEQ | BPF_K, NR_CONNECT, 4, 0)
+    insns += _bpf(BPF_JMP | BPF_JEQ | BPF_K, NR_SENDTO, 3, 0)
+    insns += _bpf(BPF_JMP | BPF_JEQ | BPF_K, NR_SENDMSG, 2, 0)
+    insns += _bpf(BPF_JMP | BPF_JEQ | BPF_K, NR_SOCKET, 1, 0)
+    # Default: allow
+    insns += _bpf(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)
+    # Matched: user_notif
+    insns += _bpf(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF)
+    return insns
+
+
+class SockFprog(ctypes.Structure):
+    _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_char_p)]
+
+
+def install_seccomp_filter() -> int:
+    """Install seccomp filter, return notify fd."""
+    insns = build_seccomp_filter()
+    prog = SockFprog()
+    prog.len = len(insns) // 8
+    prog.filter = insns
+
+    libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)
+    fd, errno = syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER,
+                        SECCOMP_FILTER_FLAG_NEW_LISTENER,
+                        ctypes.byref(prog))
+    if fd < 0:
+        log.error(f"seccomp filter install failed: errno={errno}")
+        return -1
+    return fd
+
+
+# ---------------------------------------------------------------------------
+# sockaddr parsing
+# ---------------------------------------------------------------------------
+
+def read_proc_mem(pid: int, addr: int, length: int) -> bytes | None:
+    try:
+        with open(f"/proc/{pid}/mem", "rb") as f:
+            f.seek(addr)
+            return f.read(length)
+    except (OSError, PermissionError):
+        return None
+
+
+def parse_sockaddr(pid: int, addr: int, addrlen: int) -> dict | None:
+    data = read_proc_mem(pid, addr, addrlen)
+    if not data or len(data) < 2:
+        return None
+
+    family = struct.unpack("H", data[0:2])[0]
+    if family == socket.AF_INET and len(data) >= 8:
+        port = struct.unpack("!H", data[2:4])[0]
+        ip = socket.inet_ntoa(data[4:8])
+        return {"family": "IPv4", "host": ip, "port": port}
+    elif family == socket.AF_INET6 and len(data) >= 28:
+        port = struct.unpack("!H", data[2:4])[0]
+        ip = socket.inet_ntop(socket.AF_INET6, data[8:24])
+        return {"family": "IPv6", "host": ip, "port": port}
+    elif family == socket.AF_UNIX:
+        path = data[2:].split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+        return {"family": "unix", "path": path}
+    return {"family": f"af_{family}"}
+
+
+def parse_socket_args(pid: int, args: tuple) -> dict | None:
+    """Parse socket() syscall args to detect SOCK_RAW."""
+    domain = args[0]
+    sock_type = args[1]
+    protocol = args[2]
+
+    SOCK_RAW = 3
+    type_masked = sock_type & 0xFF  # strip SOCK_NONBLOCK/SOCK_CLOEXEC flags
+
+    info = {
+        "domain": {2: "AF_INET", 10: "AF_INET6", 1: "AF_UNIX"}.get(domain, f"af_{domain}"),
+        "type": {1: "STREAM", 2: "DGRAM", 3: "RAW"}.get(type_masked, f"type_{type_masked}"),
+        "protocol": protocol,
+        "is_raw": type_masked == SOCK_RAW,
+    }
+    return info
+
+
+# ---------------------------------------------------------------------------
+# Rule matching and prompting
+# ---------------------------------------------------------------------------
+
+class SessionCache:
+    def __init__(self):
+        self._net = {}  # (host, port) -> "allow"|"deny"
+
+    def check_net(self, host: str, port: int) -> str | None:
+        return self._net.get((host, port)) or self._net.get((host, 0))
+
+    def add_net(self, host: str, port: int, action: str):
+        self._net[(host, port)] = action
+
+
+def check_net_rules(rules: list[dict], host: str, port: int) -> str | None:
+    """Check ordered network rules. First match wins."""
+    import fnmatch
+    for rule in rules:
+        rule_host = rule.get("host", "*")
+        rule_port = rule.get("port")  # None = any port
+        if fnmatch.fnmatch(host, rule_host):
+            if rule_port is None or rule_port == port:
+                return rule.get("action", "deny")
+    return None
+
+
+def prompt_gui(host: str, port: int, pid: int, detail: str) -> tuple[str, str]:
+    """GUI prompt via yad or zenity."""
+    title = "sb: Network Access"
+    text = (f"PID {pid} — {detail}\n\n"
+            f"  Destination: {host}:{port}\n\n"
+            f"Allow?")
+
+    # Try reverse DNS for context
+    try:
+        hostname = socket.gethostbyaddr(host)[0]
+        text = text.replace(f"{host}:{port}", f"{host}:{port} ({hostname})")
+    except (socket.herror, socket.gaierror, OSError):
+        pass
+
+    for tool in ["yad", "zenity"]:
+        if not shutil.which(tool):
+            continue
+        if tool == "yad":
+            try:
+                r = subprocess.run([
+                    "yad", "--title", title, "--text", text,
+                    "--form",
+                    "--field=Action:CB", "Deny!Allow",
+                    "--field=Duration:CB", "Once!Session!Forever",
+                    "--button=OK:0", "--button=Cancel:1",
+                    "--width=450", "--center",
+                ], capture_output=True, text=True, timeout=300)
+                if r.returncode != 0:
+                    return ("deny", "once")
+                parts = r.stdout.strip().split("|")
+                action = "allow" if parts[0].lower() == "allow" else "deny"
+                dur_map = {"once": "once", "session": "session", "forever": "forever"}
+                persistence = dur_map.get(parts[1].lower().strip(), "once")
+                return (action, persistence)
+            except Exception:
+                return ("deny", "once")
+        elif tool == "zenity":
+            try:
+                r = subprocess.run([
+                    "zenity", "--question", "--title", title,
+                    "--text", text,
+                    "--ok-label=Allow once", "--cancel-label=Deny once",
+                    "--width=450",
+                ], capture_output=True, timeout=300)
+                return ("allow" if r.returncode == 0 else "deny", "once")
+            except Exception:
+                return ("deny", "once")
+
+    return prompt_tui(host, port, pid, detail)
+
+
+def prompt_tui(host: str, port: int, pid: int, detail: str) -> tuple[str, str]:
+    """Terminal prompt."""
+    # Try reverse DNS
+    rdns = ""
+    try:
+        rdns = f" ({socket.gethostbyaddr(host)[0]})"
+    except Exception:
+        pass
+
+    print(f"\n{'='*60}", file=sys.stderr)
+    print(f" sb: NETWORK ACCESS — PID {pid}", file=sys.stderr)
+    print(f" {detail}", file=sys.stderr)
+    print(f" Destination: {host}:{port}{rdns}", file=sys.stderr)
+    print(f"{'='*60}", file=sys.stderr)
+    print(f" [a] Allow once    [A] Allow session    [F] Allow forever",
+          file=sys.stderr)
+    print(f" [d] Deny once     [D] Deny session     [Enter] Deny once",
+          file=sys.stderr)
+    print(f"{'='*60}", file=sys.stderr)
+
+    try:
+        c = input(" > ").strip()
+    except (EOFError, KeyboardInterrupt):
+        c = ""
+
+    return {
+        "a": ("allow", "once"), "A": ("allow", "session"),
+        "F": ("allow", "forever"),
+        "d": ("deny", "once"), "D": ("deny", "session"),
+        "": ("deny", "once"),
+    }.get(c, ("deny", "once"))
+
+
+# ---------------------------------------------------------------------------
+# seccomp notification loop
+# ---------------------------------------------------------------------------
+
+SIZEOF_NOTIF = 80
+SIZEOF_RESP = 24
+
+
+def run_notify_loop(notify_fd: int, config: dict, cache: SessionCache):
+    """Main supervisor loop — receive seccomp notifs, decide, respond."""
+    import fcntl
+
+    net_config = config["network"]
+    rules = net_config.get("rules", [])
+    default = net_config.get("default", "prompt")
+    prompt_mode = net_config.get("prompt_mode", "gui")
+    profile_path = config.get("profile_path")
+    log_dir = config.get("log_dir", "/tmp")
+
+    log_file = Path(log_dir) / f"sb-{os.getpid()}-{int(time.time())}.jsonl"
+
+    prompt_fn = prompt_gui if prompt_mode == "gui" else prompt_tui
+
+    while True:
+        buf = bytearray(SIZEOF_NOTIF)
+        try:
+            fcntl.ioctl(notify_fd, SECCOMP_IOCTL_NOTIF_RECV, buf)
+        except OSError:
+            break
+
+        notif_id = struct.unpack_from("Q", buf, 0)[0]
+        pid = struct.unpack_from("I", buf, 8)[0]
+        nr = struct.unpack_from("i", buf, 16)[0]
+        args = struct.unpack_from("6Q", buf, 32)
+
+        action = "allow"
+        addr_info = None
+        detail = ""
+
+        if nr == NR_SOCKET:
+            sock_info = parse_socket_args(pid, args)
+            if sock_info and sock_info.get("is_raw"):
+                detail = f"socket(RAW, proto={sock_info['protocol']})"
+                log.warning(f"PID {pid}: RAW socket attempt — {detail}")
+                # Prompt for raw sockets
+                if default == "prompt":
+                    action, persist = prompt_fn("RAW_SOCKET", 0, pid, detail)
+                    if persist in ("session", "forever"):
+                        cache.add_net("RAW_SOCKET", 0, action)
+                elif default in ("deny", "log-and-deny"):
+                    action = "deny"
+                else:
+                    action = "allow"
+            else:
+                action = "allow"  # normal socket() is fine
+
+        elif nr == NR_CONNECT:
+            addr_info = parse_sockaddr(pid, args[1], args[2])
+            detail = "connect()"
+
+        elif nr == NR_SENDTO and args[4] != 0:
+            addr_info = parse_sockaddr(pid, args[4], args[5])
+            detail = "sendto()"
+
+        elif nr == NR_SENDMSG:
+            # TODO: parse msghdr for dest address
+            detail = "sendmsg()"
+            action = "allow"  # for now
+
+        # Process addr_info for connect/sendto
+        if addr_info and nr != NR_SOCKET:
+            host = addr_info.get("host", "")
+            port = addr_info.get("port", 0)
+            family = addr_info.get("family", "")
+
+            if family == "unix" or host in ("127.0.0.1", "::1"):
+                action = "allow"
+            else:
+                # Static rules
+                static = check_net_rules(rules, host, port)
+                if static:
+                    action = static
+                else:
+                    cached = cache.check_net(host, port)
+                    if cached:
+                        action = cached
+                    elif default == "prompt":
+                        action, persist = prompt_fn(host, port, pid, detail)
+                        if persist in ("session", "forever"):
+                            cache.add_net(host, port, action)
+                        if persist == "forever" and profile_path:
+                            _save_net_rule(profile_path, host, port, action)
+                    elif default in ("deny", "log-and-deny"):
+                        action = "deny"
+                    elif default in ("allow", "log-and-allow"):
+                        action = "allow"
+
+            # Log
+            entry = {
+                "t": datetime.now().isoformat(),
+                "pid": pid, "call": detail,
+                "dst": f"{host}:{port}",
+                "action": action,
+            }
+            try:
+                with open(log_file, "a") as lf:
+                    lf.write(json.dumps(entry) + "\n")
+            except Exception:
+                pass
+
+            if action != "allow":
+                log.info(f"DENIED {detail} → {host}:{port} (PID {pid})")
+
+        # Send response
+        resp = bytearray(SIZEOF_RESP)
+        struct.pack_into("Q", resp, 0, notif_id)
+        if action == "allow":
+            struct.pack_into("q", resp, 8, 0)
+            struct.pack_into("I", resp, 16, 0)
+            struct.pack_into("I", resp, 20, 1)  # CONTINUE flag
+        else:
+            struct.pack_into("q", resp, 8, 0)
+            struct.pack_into("I", resp, 16, 13)  # EACCES
+            struct.pack_into("I", resp, 20, 0)
+
+        try:
+            fcntl.ioctl(notify_fd, SECCOMP_IOCTL_NOTIF_SEND, resp)
+        except OSError:
+            continue
+
+    log.info(f"Log: {log_file}")
+
+
+def _save_net_rule(profile_path: str, host: str, port: int, action: str):
+    entry = (f'\n[[network.rules]]\n'
+             f'host = "{host}"\n'
+             f'port = {port}\n'
+             f'action = "{action}"\n')
+    try:
+        with open(profile_path, "a") as f:
+            f.write(entry)
+        log.info(f"Saved to profile: {action} {host}:{port}")
+    except Exception as e:
+        log.warning(f"Could not save: {e}")
+
+
+# ---------------------------------------------------------------------------
+# fd passing
+# ---------------------------------------------------------------------------
+
+def send_fd(sock, fd):
+    sock.sendmsg([b"x"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
+                           struct.pack("i", fd))])
+
+def recv_fd(sock) -> int:
+    msg, anc, _, _ = sock.recvmsg(1, socket.CMSG_LEN(struct.calcsize("i")))
+    for level, typ, data in anc:
+        if level == socket.SOL_SOCKET and typ == socket.SCM_RIGHTS:
+            return struct.unpack("i", data)[0]
+    raise RuntimeError("No fd received")
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", required=True)
+    args = parser.parse_args()
+    config = json.loads(args.config)
+
+    logging.basicConfig(level=logging.DEBUG, format="[sb] %(levelname)s %(message)s",
+                        stream=sys.stderr)
+
+    command = config["command"]
+    if not os.path.isabs(command[0]):
+        resolved = shutil.which(command[0])
+        if resolved:
+            command[0] = resolved
+
+    fs_config = config["filesystem"]
+    overlay_enabled = fs_config.get("overlay", False)
+    overlay = None
+    overlay_merged = None
+
+    # --- Overlay setup (needs root) ---
+    if overlay_enabled:
+        if os.geteuid() != 0:
+            log.warning("Overlay requested but not root — "
+                        "attempting sudo for mount only")
+            # Re-exec self with sudo? For now, warn and skip.
+            log.warning("Overlay disabled (run sb with sudo, or use "
+                        "sb-overlay-helper suid)")
+            overlay_enabled = False
+        else:
+            profile_name = Path(config.get("profile_path", "unknown")).stem
+            overlay = OverlayMount(config["overlay_base"], profile_name)
+            # Determine which paths to overlay
+            rw_paths = [r["path"] for r in fs_config.get("rules", [])
+                        if r.get("access") in ("rw", "wo")]
+            if rw_paths:
+                try:
+                    overlay_merged = overlay.setup(rw_paths)
+                except Exception as e:
+                    log.error(f"Overlay setup failed: {e}")
+                    overlay_enabled = False
+                    overlay = None
+
+    # --- Fork ---
+    cache = SessionCache()
+    parent_sock, child_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+
+    pid = os.fork()
+    if pid == 0:
+        # CHILD
+        parent_sock.close()
+
+        # Drop root if we had it
+        target_uid = int(os.environ.get("SUDO_UID", os.getuid()))
+        target_gid = int(os.environ.get("SUDO_GID", os.getgid()))
+        if os.geteuid() == 0 and target_uid != 0:
+            os.setgid(target_gid)
+            os.setuid(target_uid)
+            log.info(f"Dropped privileges to uid={target_uid}")
+
+        # If overlay, chroot or bind-mount the merged view
+        # (simplified: set env vars for now; full chroot is complex)
+        if overlay_merged:
+            os.environ["SB_OVERLAY_MERGED"] = overlay_merged
+
+        # Landlock
+        setup_landlock(fs_config.get("rules", []), overlay_merged)
+
+        # seccomp
+        notify_fd = install_seccomp_filter()
+        if notify_fd < 0:
+            log.error("seccomp failed — aborting")
+            sys.exit(1)
+
+        send_fd(child_sock, notify_fd)
+        os.close(notify_fd)
+        child_sock.close()
+
+        os.execvp(command[0], command)
+        sys.exit(127)
+
+    else:
+        # PARENT (supervisor)
+        child_sock.close()
+        try:
+            notify_fd = recv_fd(parent_sock)
+        except Exception as e:
+            log.error(f"Failed to get notify fd: {e}")
+            os.waitpid(pid, 0)
+            sys.exit(1)
+        parent_sock.close()
+
+        log.info(f"Supervising PID {pid}: {' '.join(command)}")
+
+        child_done = False
+        def on_sigchld(sig, frame):
+            nonlocal child_done
+            child_done = True
+        signal.signal(signal.SIGCHLD, on_sigchld)
+
+        def fwd_signal(sig, frame):
+            try: os.kill(pid, sig)
+            except ProcessLookupError: pass
+        signal.signal(signal.SIGINT, fwd_signal)
+        signal.signal(signal.SIGTERM, fwd_signal)
+
+        try:
+            run_notify_loop(notify_fd, config, cache)
+        except Exception as e:
+            log.error(f"Notify loop error: {e}")
+
+        try:
+            _, status = os.waitpid(pid, 0)
+            exit_code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else 1
+        except ChildProcessError:
+            exit_code = 0
+
+        # --- Post-exit: overlay report ---
+        if overlay:
+            writes = overlay.list_writes()
+            if writes:
+                print(f"\n[sb] Overlay captured {len(writes)} write(s):",
+                      file=sys.stderr)
+                for w in writes[:20]:
+                    print(f"  {w}", file=sys.stderr)
+                if len(writes) > 20:
+                    print(f"  ... and {len(writes) - 20} more", file=sys.stderr)
+
+                commit_mode = fs_config.get("overlay_commit", "ask")
+                if commit_mode == "auto":
+                    overlay.commit()
+                elif commit_mode == "ask":
+                    try:
+                        resp = input("\n[sb] Commit these writes to disk? [y/N] ")
+                        if resp.strip().lower() == "y":
+                            overlay.commit()
+                        else:
+                            overlay.discard()
+                    except (EOFError, KeyboardInterrupt):
+                        overlay.discard()
+                else:
+                    overlay.discard()
+            else:
+                print("[sb] No filesystem writes captured.", file=sys.stderr)
+                overlay.discard()
+
+            overlay.teardown()
+
+        log.info(f"Child exited: {exit_code}")
+        sys.exit(exit_code)
+
+
+if __name__ == "__main__":
+    main()

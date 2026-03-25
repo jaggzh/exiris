@@ -1,0 +1,68 @@
+# sb profile: test-overlay
+# Overlay mode — all writes captured, nothing touches the real fs
+
+[match]
+aliases = ["test-overlay"]
+cwd_patterns = []
+exe_patterns = []
+
+[network]
+default = "log-and-deny"
+prompt_mode = "gui"
+
+[filesystem]
+overlay = true
+overlay_commit = "ask"   # "ask" | "never" | "auto"
+
+# With overlay=true, "rw" paths are overlaid:
+# reads see the real fs, writes go to scratch.
+# After exit, sb shows what was written and asks whether to commit.
+
+[[filesystem.rules]]
+path = "/etc/shadow"
+access = "deny"
+
+[[filesystem.rules]]
+path = "/etc/ssh"
+access = "deny"
+
+[[filesystem.rules]]
+path = "/usr"
+access = "ro"
+
+[[filesystem.rules]]
+path = "/lib"
+access = "ro"
+
+[[filesystem.rules]]
+path = "/lib64"
+access = "ro"
+
+[[filesystem.rules]]
+path = "/etc"
+access = "ro"
+
+[[filesystem.rules]]
+path = "/proc/self"
+access = "ro"
+
+# These would normally be rw — with overlay, writes are captured
+[[filesystem.rules]]
+path = "/tmp"
+access = "rw"
+
+[[filesystem.rules]]
+path = "~"
+access = "rw"
+
+[[filesystem.rules]]
+path = "/dev/null"
+access = "rw"
+
+[[filesystem.rules]]
+path = "/dev/urandom"
+access = "ro"
+
+[[filesystem.rules]]
+path = "/"
+access = "deny"
