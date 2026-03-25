@@ -3,9 +3,9 @@
 #
 # Run with different profiles to test behavior:
 #
-#   sb -p test-sandbox ./test-sandbox.sh           # interactive prompts
+#   sb -p test-sandbox --tui ./test-sandbox.sh           # interactive prompts
 #   sb -p test-sandbox --log-only ./test-sandbox.sh # deny+log, no prompts
-#   sb -p test-overlay ./test-sandbox.sh            # overlay write capture
+#   sb -p test-overlay --tui ./test-sandbox.sh            # overlay write capture
 
 set -u
 pass=0; fail=0; info=0

@@ -36,8 +36,13 @@ log = logging.getLogger("sb")
 # ---------------------------------------------------------------------------
 libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
 
-def syscall(*args):
-    """Call libc.syscall with errno checking."""
+# CRITICAL: syscall returns long, not int. Without this, fd values get
+# truncated/sign-extended on x86_64 and everything breaks silently.
+libc.syscall.restype = ctypes.c_long
+libc.prctl.restype = ctypes.c_int
+
+def syscall_raw(*args):
+    """Call libc.syscall, return (retval, errno). retval is a c_long."""
     ret = libc.syscall(*args)
     if ret < 0:
         errno = ctypes.get_errno()
@@ -55,8 +60,15 @@ SECCOMP_FILTER_FLAG_NEW_LISTENER = (1 << 3)
 SECCOMP_RET_USER_NOTIF        = 0x7FC00000
 SECCOMP_RET_ALLOW             = 0x7FFF0000
 
-SECCOMP_IOCTL_NOTIF_RECV = 0xC0502100
-SECCOMP_IOCTL_NOTIF_SEND = 0xC0182101
+def _make_ioctl_rw(size, typ, nr):
+    """Compute _IOWR(typ, nr, size) — needed because ioctl encodes struct size."""
+    return (3 << 30) | (size << 16) | (typ << 8) | nr
+
+def get_seccomp_ioctls(notif_size, resp_size):
+    """Compute ioctl numbers from actual struct sizes."""
+    recv = _make_ioctl_rw(notif_size, 0x21, 0)
+    send = _make_ioctl_rw(resp_size, 0x21, 1)
+    return recv, send
 
 PR_SET_NO_NEW_PRIVS = 38
 
@@ -243,7 +255,7 @@ def setup_landlock(fs_rules: list[dict], overlay_merged: str | None) -> bool:
     attr.handled_access_fs = handled
     attr.handled_access_net = 0
 
-    fd, errno = syscall(SYS_landlock_create, ctypes.byref(attr),
+    fd, errno = syscall_raw(SYS_landlock_create, ctypes.byref(attr),
                         ctypes.sizeof(attr), 0)
     if fd < 0:
         if errno == 38:  # ENOSYS
@@ -275,7 +287,7 @@ def setup_landlock(fs_rules: list[dict], overlay_merged: str | None) -> bool:
             _add_landlock_rule(fd, p, LANDLOCK_READ | LANDLOCK_WRITE)
 
     libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)
-    ret, errno = syscall(SYS_landlock_restrict, fd, 0)
+    ret, errno = syscall_raw(SYS_landlock_restrict, fd, 0)
     os.close(fd)
 
     if ret < 0:
@@ -295,7 +307,7 @@ def _add_landlock_rule(ruleset_fd: int, path: str, access: int):
         beneath = LandlockPathBeneathAttr()
         beneath.allowed_access = access
         beneath.parent_fd = fd
-        syscall(SYS_landlock_add_rule, ruleset_fd,
+        syscall_raw(SYS_landlock_add_rule, ruleset_fd,
                 LANDLOCK_RULE_PATH_BENEATH, ctypes.byref(beneath), 0)
     finally:
         os.close(fd)
@@ -346,7 +358,7 @@ def install_seccomp_filter() -> int:
     prog.filter = insns
 
     libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)
-    fd, errno = syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER,
+    fd, errno = syscall_raw(SYS_seccomp, SECCOMP_SET_MODE_FILTER,
                         SECCOMP_FILTER_FLAG_NEW_LISTENER,
                         ctypes.byref(prog))
     if fd < 0:
@@ -521,13 +533,44 @@ def prompt_tui(host: str, port: int, pid: int, detail: str) -> tuple[str, str]:
 # seccomp notification loop
 # ---------------------------------------------------------------------------
 
+# Default struct sizes for x86_64 (kernel 5.9+)
+# These get overridden at runtime if we can query the kernel
 SIZEOF_NOTIF = 80
 SIZEOF_RESP = 24
+
+# seccomp(SECCOMP_GET_NOTIF_SIZES, 0, &sizes) — syscall to query sizes
+SECCOMP_GET_NOTIF_SIZES = 3
+
+class SeccompNotifSizes(ctypes.Structure):
+    _fields_ = [
+        ("seccomp_notif", ctypes.c_uint16),
+        ("seccomp_notif_resp", ctypes.c_uint16),
+        ("seccomp_data", ctypes.c_uint16),
+    ]
+
+def query_notif_sizes() -> tuple[int, int]:
+    """Query the kernel for actual seccomp_notif struct sizes."""
+    global SIZEOF_NOTIF, SIZEOF_RESP
+    sizes = SeccompNotifSizes()
+    ret, errno = syscall_raw(SYS_seccomp, SECCOMP_GET_NOTIF_SIZES, 0,
+                             ctypes.byref(sizes))
+    if ret == 0:
+        SIZEOF_NOTIF = sizes.seccomp_notif
+        SIZEOF_RESP = sizes.seccomp_notif_resp
+        log.debug(f"Kernel notif sizes: notif={SIZEOF_NOTIF} resp={SIZEOF_RESP}")
+    else:
+        log.debug(f"GET_NOTIF_SIZES unavailable (errno={errno}), "
+                  f"using defaults: notif={SIZEOF_NOTIF} resp={SIZEOF_RESP}")
+    return SIZEOF_NOTIF, SIZEOF_RESP
 
 
 def run_notify_loop(notify_fd: int, config: dict, cache: SessionCache):
     """Main supervisor loop — receive seccomp notifs, decide, respond."""
     import fcntl
+
+    # Compute ioctl numbers from actual struct sizes
+    IOCTL_RECV, IOCTL_SEND = get_seccomp_ioctls(SIZEOF_NOTIF, SIZEOF_RESP)
+    log.debug(f"ioctl RECV=0x{IOCTL_RECV:08X} SEND=0x{IOCTL_SEND:08X}")
 
     net_config = config["network"]
     rules = net_config.get("rules", [])
@@ -543,7 +586,7 @@ def run_notify_loop(notify_fd: int, config: dict, cache: SessionCache):
     while True:
         buf = bytearray(SIZEOF_NOTIF)
         try:
-            fcntl.ioctl(notify_fd, SECCOMP_IOCTL_NOTIF_RECV, buf)
+            fcntl.ioctl(notify_fd, IOCTL_RECV, buf)
         except OSError:
             break
 
@@ -643,7 +686,7 @@ def run_notify_loop(notify_fd: int, config: dict, cache: SessionCache):
             struct.pack_into("I", resp, 20, 0)
 
         try:
-            fcntl.ioctl(notify_fd, SECCOMP_IOCTL_NOTIF_SEND, resp)
+            fcntl.ioctl(notify_fd, IOCTL_SEND, resp)
         except OSError:
             continue
 
@@ -664,19 +707,8 @@ def _save_net_rule(profile_path: str, host: str, port: int, action: str):
 
 
 # ---------------------------------------------------------------------------
-# fd passing
+# fd passing (kept as utility — not used in main flow since sendmsg is filtered)
 # ---------------------------------------------------------------------------
-
-def send_fd(sock, fd):
-    sock.sendmsg([b"x"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
-                           struct.pack("i", fd))])
-
-def recv_fd(sock) -> int:
-    msg, anc, _, _ = sock.recvmsg(1, socket.CMSG_LEN(struct.calcsize("i")))
-    for level, typ, data in anc:
-        if level == socket.SOL_SOCKET and typ == socket.SCM_RIGHTS:
-            return struct.unpack("i", data)[0]
-    raise RuntimeError("No fd received")
 
 
 # ---------------------------------------------------------------------------
@@ -697,6 +729,9 @@ def main():
         resolved = shutil.which(command[0])
         if resolved:
             command[0] = resolved
+
+    # Query kernel for correct struct sizes before fork
+    query_notif_sizes()
 
     fs_config = config["filesystem"]
     overlay_enabled = fs_config.get("overlay", False)
@@ -743,37 +778,107 @@ def main():
             os.setuid(target_uid)
             log.info(f"Dropped privileges to uid={target_uid}")
 
-        # If overlay, chroot or bind-mount the merged view
-        # (simplified: set env vars for now; full chroot is complex)
         if overlay_merged:
             os.environ["SB_OVERLAY_MERGED"] = overlay_merged
 
-        # Landlock
+        # 1. Landlock (fs restrictions)
+        log.debug("Child: applying Landlock...")
         setup_landlock(fs_config.get("rules", []), overlay_merged)
 
-        # seccomp
+        # 2. Install seccomp filter — returns the notify fd.
+        #    After this, connect/sendto/sendmsg/socket are all intercepted.
+        #    We use write() (syscall 1, not filtered) to send the fd number
+        #    to the parent, which then uses pidfd_getfd() to duplicate it.
+        log.debug("Child: installing seccomp filter...")
         notify_fd = install_seccomp_filter()
         if notify_fd < 0:
-            log.error("seccomp failed — aborting")
+            child_sock.sendall(b"\x00")
+            log.error("seccomp filter install failed — aborting")
             sys.exit(1)
 
-        send_fd(child_sock, notify_fd)
+        log.debug(f"Child: seccomp installed, notify_fd={notify_fd}")
+
+        # Send fd number via write() (not sendmsg — that's filtered now)
+        fd_bytes = struct.pack("i", notify_fd)
+        child_sock.sendall(fd_bytes)
+
+        # Wait for parent to confirm it has duplicated the fd
+        ack = child_sock.recv(1)
+        log.debug(f"Child: parent acknowledged (ack={ack!r})")
+
         os.close(notify_fd)
         child_sock.close()
 
+        # 3. Exec the target
+        log.debug(f"Child: exec {command}")
         os.execvp(command[0], command)
         sys.exit(127)
 
     else:
         # PARENT (supervisor)
         child_sock.close()
+
+        log.info(f"Supervising PID {pid}: {' '.join(command)}")
+
+        # Receive the notify fd number from child
         try:
-            notify_fd = recv_fd(parent_sock)
+            fd_bytes = parent_sock.recv(4)
+            if len(fd_bytes) < 4:
+                # Child sent failure byte or died
+                log.error("Child failed during setup")
+                os.waitpid(pid, 0)
+                sys.exit(1)
+
+            child_notify_fd = struct.unpack("i", fd_bytes)[0]
+            log.debug(f"Parent: child's notify_fd={child_notify_fd}")
+
+            # Use pidfd_getfd to duplicate the fd from the child process
+            # pidfd_getfd(pidfd, targetfd, flags) — syscall 438
+            SYS_pidfd_open = 434  # pidfd_open(pid, flags)
+            SYS_pidfd_getfd = 438  # pidfd_getfd(pidfd, fd, flags)
+
+            pidfd, errno = syscall_raw(SYS_pidfd_open, pid, 0)
+            if pidfd < 0:
+                log.error(f"pidfd_open failed: errno={errno}")
+                # Fallback: try /proc/pid/fd
+                proc_fd_path = f"/proc/{pid}/fd/{child_notify_fd}"
+                log.debug(f"Parent: trying fallback open of {proc_fd_path}")
+                try:
+                    notify_fd = os.open(proc_fd_path, os.O_RDWR)
+                except OSError as e:
+                    log.error(f"Fallback open failed: {e}")
+                    os.kill(pid, signal.SIGKILL)
+                    os.waitpid(pid, 0)
+                    sys.exit(1)
+            else:
+                notify_fd, errno = syscall_raw(SYS_pidfd_getfd, pidfd, child_notify_fd, 0)
+                os.close(pidfd)
+                if notify_fd < 0:
+                    log.error(f"pidfd_getfd failed: errno={errno}")
+                    # Fallback
+                    proc_fd_path = f"/proc/{pid}/fd/{child_notify_fd}"
+                    log.debug(f"Parent: trying fallback open of {proc_fd_path}")
+                    try:
+                        notify_fd = os.open(proc_fd_path, os.O_RDWR)
+                    except OSError as e:
+                        log.error(f"Fallback open failed: {e}")
+                        os.kill(pid, signal.SIGKILL)
+                        os.waitpid(pid, 0)
+                        sys.exit(1)
+
+            log.debug(f"Parent: got notify_fd={notify_fd}")
+
+            # Ack to child that we have the fd
+            parent_sock.sendall(b"\x01")
+            parent_sock.close()
+
         except Exception as e:
             log.error(f"Failed to get notify fd: {e}")
+            import traceback
+            traceback.print_exc()
+            os.kill(pid, signal.SIGKILL)
             os.waitpid(pid, 0)
             sys.exit(1)
-        parent_sock.close()
 
         log.info(f"Supervising PID {pid}: {' '.join(command)}")
 
