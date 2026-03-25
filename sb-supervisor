@@ -763,12 +763,18 @@ def main():
 
     # --- Fork ---
     cache = SessionCache()
-    parent_sock, child_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    #parent_sock, child_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    # Use os.pipe(), NOT socketpair. Python's socket.send/recv use sendto()
+    # (syscall 44) which our seccomp filter intercepts. os.read/os.write
+    # use syscalls 0/1 which are NOT filtered.
+    child_to_parent_r, child_to_parent_w = os.pipe()
+    parent_to_child_r, parent_to_child_w = os.pipe()
 
     pid = os.fork()
     if pid == 0:
         # CHILD
-        parent_sock.close()
+        os.close(child_to_parent_r)
+        os.close(parent_to_child_w)
 
         # Drop root if we had it
         target_uid = int(os.environ.get("SUDO_UID", os.getuid()))
@@ -787,27 +793,29 @@ def main():
 
         # 2. Install seccomp filter — returns the notify fd.
         #    After this, connect/sendto/sendmsg/socket are all intercepted.
-        #    We use write() (syscall 1, not filtered) to send the fd number
-        #    to the parent, which then uses pidfd_getfd() to duplicate it.
+        #    We use os.write() on a pipe (syscall 1, not filtered) to send
+        #    the fd number to the parent, which uses pidfd_getfd() to dup it.
         log.debug("Child: installing seccomp filter...")
         notify_fd = install_seccomp_filter()
         if notify_fd < 0:
-            child_sock.sendall(b"\x00")
+            os.write(child_to_parent_w, b"\x00")
             log.error("seccomp filter install failed — aborting")
             sys.exit(1)
 
         log.debug(f"Child: seccomp installed, notify_fd={notify_fd}")
 
-        # Send fd number via write() (not sendmsg — that's filtered now)
+        # Send fd number via os.write (NOT socket.send — sendto is filtered)
         fd_bytes = struct.pack("i", notify_fd)
-        child_sock.sendall(fd_bytes)
+        os.write(child_to_parent_w, fd_bytes)
+        log.debug("Child: sent notify_fd number, waiting for parent ack...")
 
         # Wait for parent to confirm it has duplicated the fd
-        ack = child_sock.recv(1)
+        ack = os.read(parent_to_child_r, 1)
         log.debug(f"Child: parent acknowledged (ack={ack!r})")
 
         os.close(notify_fd)
-        child_sock.close()
+        os.close(child_to_parent_w)
+        os.close(parent_to_child_r)
 
         # 3. Exec the target
         log.debug(f"Child: exec {command}")
@@ -816,13 +824,16 @@ def main():
 
     else:
         # PARENT (supervisor)
-        child_sock.close()
+        os.close(child_to_parent_w)
+        os.close(parent_to_child_r)
 
         log.info(f"Supervising PID {pid}: {' '.join(command)}")
 
-        # Receive the notify fd number from child
+        # Receive the notify fd number from child (via pipe, not socket)
         try:
-            fd_bytes = parent_sock.recv(4)
+            fd_bytes = os.read(child_to_parent_r, 4)
+            os.close(child_to_parent_r)
+
             if len(fd_bytes) < 4:
                 # Child sent failure byte or died
                 log.error("Child failed during setup")
@@ -833,9 +844,8 @@ def main():
             log.debug(f"Parent: child's notify_fd={child_notify_fd}")
 
             # Use pidfd_getfd to duplicate the fd from the child process
-            # pidfd_getfd(pidfd, targetfd, flags) — syscall 438
-            SYS_pidfd_open = 434  # pidfd_open(pid, flags)
-            SYS_pidfd_getfd = 438  # pidfd_getfd(pidfd, fd, flags)
+            SYS_pidfd_open = 434
+            SYS_pidfd_getfd = 438
 
             pidfd, errno = syscall_raw(SYS_pidfd_open, pid, 0)
             if pidfd < 0:
@@ -851,7 +861,8 @@ def main():
                     os.waitpid(pid, 0)
                     sys.exit(1)
             else:
-                notify_fd, errno = syscall_raw(SYS_pidfd_getfd, pidfd, child_notify_fd, 0)
+                notify_fd, errno = syscall_raw(SYS_pidfd_getfd, pidfd,
+                                               child_notify_fd, 0)
                 os.close(pidfd)
                 if notify_fd < 0:
                     log.error(f"pidfd_getfd failed: errno={errno}")
@@ -869,8 +880,8 @@ def main():
             log.debug(f"Parent: got notify_fd={notify_fd}")
 
             # Ack to child that we have the fd
-            parent_sock.sendall(b"\x01")
-            parent_sock.close()
+            os.write(parent_to_child_w, b"\x01")
+            os.close(parent_to_child_w)
 
         except Exception as e:
             log.error(f"Failed to get notify fd: {e}")
@@ -880,7 +891,8 @@ def main():
             os.waitpid(pid, 0)
             sys.exit(1)
 
-        log.info(f"Supervising PID {pid}: {' '.join(command)}")
+        log.info(f"Network default: {config['network']['default']}")
+        log.info(f"FS rules: {len(config['filesystem']['rules'])} entries")
 
         child_done = False
         def on_sigchld(sig, frame):
