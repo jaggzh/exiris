@@ -247,8 +247,16 @@ class LandlockPathBeneathAttr(ctypes.Structure):
     ]
 
 
-def setup_landlock(fs_rules: list[dict], overlay_merged: str | None) -> bool:
-    """Apply Landlock. Called in CHILD before exec."""
+def setup_landlock(fs_rules: list[dict], overlay_merged: str | None,
+                   command_path: str | None = None,
+                   cwd: str | None = None) -> bool:
+    """Apply Landlock. Called in CHILD before exec.
+    
+    command_path: resolved path to the target binary/script — auto-allowed
+                  for read+execute so the child can actually run it.
+    cwd: working directory — auto-allowed for read so the child can
+         access relative paths. NOT auto-allowed for write.
+    """
     handled = LANDLOCK_READ | LANDLOCK_WRITE | LANDLOCK_ACCESS_FS_REFER
 
     attr = LandlockRulesetAttr()
@@ -269,7 +277,6 @@ def setup_landlock(fs_rules: list[dict], overlay_merged: str | None) -> bool:
     # If overlay is active, all "rw" paths in the merged mount need Landlock
     # access to the merged path instead
     if overlay_merged:
-        # Grant rw to the entire merged mount
         _add_landlock_rule(fd, overlay_merged, LANDLOCK_READ | LANDLOCK_WRITE)
 
     # Apply read rules
@@ -281,8 +288,40 @@ def setup_landlock(fs_rules: list[dict], overlay_merged: str | None) -> bool:
         for path, access in write_paths.items():
             _add_landlock_rule(fd, path, access)
 
+    # Auto-allow the target command's directory (read+execute)
+    # so Landlock doesn't block the exec itself.
+    if command_path:
+        cmd_dir = os.path.dirname(os.path.realpath(command_path))
+        if cmd_dir and os.path.isdir(cmd_dir):
+            log.debug(f"Landlock: auto-allowing read on command dir: {cmd_dir}")
+            _add_landlock_rule(fd, cmd_dir, LANDLOCK_READ)
+
+    # Auto-allow cwd for read (common need for scripts with relative paths)
+    if cwd and os.path.isdir(cwd):
+        cwd_real = os.path.realpath(cwd)
+        already_covered = False
+        for path in list(read_paths.keys()) + list(write_paths.keys()):
+            try:
+                if cwd_real == os.path.realpath(path) or \
+                   cwd_real.startswith(os.path.realpath(path) + "/"):
+                    already_covered = True
+                    break
+            except OSError:
+                continue
+        if not already_covered:
+            log.debug(f"Landlock: auto-allowing read on cwd: {cwd_real}")
+            _add_landlock_rule(fd, cwd_real, LANDLOCK_READ)
+
+    # Auto-detect interpreter runtime paths.
+    # Programs run under sb often use python, perl, etc. which need
+    # access to their runtime directories (virtualenvs, site-packages,
+    # shared libraries). We detect these from the current interpreter
+    # and from common locations.
+    _auto_allow_runtime_paths(fd, read_paths, write_paths, command_path)
+
     # Always allow some essentials
-    for p in ["/dev/null", "/dev/zero", "/dev/urandom", "/dev/random"]:
+    for p in ["/dev/null", "/dev/zero", "/dev/urandom", "/dev/random",
+              "/dev/fd", "/dev/stdin", "/dev/stdout", "/dev/stderr"]:
         if os.path.exists(p):
             _add_landlock_rule(fd, p, LANDLOCK_READ | LANDLOCK_WRITE)
 
@@ -298,17 +337,117 @@ def setup_landlock(fs_rules: list[dict], overlay_merged: str | None) -> bool:
     return True
 
 
+def _auto_allow_runtime_paths(ruleset_fd: int, read_paths: dict,
+                               write_paths: dict,
+                               command_path: str | None):
+    """Auto-detect and allow paths needed by interpreters and runtimes.
+    
+    Without this, programs fail at startup because Landlock blocks access
+    to virtualenv dirs, shared libraries, locale data, etc. We detect
+    these from the current Python interpreter and from the target command.
+    """
+    already_allowed = set(read_paths.keys()) | set(write_paths.keys())
+
+    def _allow_if_new(path: str, label: str):
+        """Allow a path for read if it exists and isn't already covered."""
+        if not path or not os.path.exists(path):
+            return
+        rp = os.path.realpath(path)
+        # Check if already covered by an explicit rule
+        for allowed in already_allowed:
+            try:
+                ar = os.path.realpath(allowed)
+                if rp == ar or rp.startswith(ar + "/"):
+                    return
+            except OSError:
+                continue
+        log.debug(f"Landlock: auto-allowing read ({label}): {rp}")
+        _add_landlock_rule(ruleset_fd, rp, LANDLOCK_READ)
+        already_allowed.add(rp)
+
+    # Python runtime paths — needed for any python script/program
+    import sysconfig
+    _allow_if_new(sys.prefix, "sys.prefix")
+    _allow_if_new(sys.exec_prefix, "sys.exec_prefix")
+    _allow_if_new(sys.base_prefix, "sys.base_prefix")
+    _allow_if_new(sys.base_exec_prefix, "sys.base_exec_prefix")
+
+    # Virtualenv path (the critical one that was missing)
+    venv = os.environ.get("VIRTUAL_ENV")
+    if venv:
+        _allow_if_new(venv, "VIRTUAL_ENV")
+
+    # Python stdlib and site-packages directories
+    for path in sys.path:
+        if path and os.path.isdir(path):
+            _allow_if_new(path, "sys.path")
+
+    # sysconfig paths (includes platlib, purelib, etc.)
+    for name in ("stdlib", "platstdlib", "purelib", "platlib", "data"):
+        p = sysconfig.get_path(name)
+        if p:
+            _allow_if_new(p, f"sysconfig.{name}")
+
+    # Detect shebang interpreter for scripts
+    if command_path:
+        try:
+            with open(command_path, "rb") as f:
+                first = f.read(256)
+            if first.startswith(b"#!"):
+                shebang = first.split(b"\n", 1)[0].decode("utf-8", errors="replace")
+                interp = shebang[2:].strip().split()[0]
+                if interp.startswith("/"):
+                    interp_real = os.path.realpath(interp)
+                    interp_dir = os.path.dirname(interp_real)
+                    _allow_if_new(interp_dir, f"shebang interpreter dir")
+        except (OSError, UnicodeDecodeError):
+            pass
+
+    # Common runtime paths that programs often need
+    for p in ["/run", "/var/run",           # runtime state (NSS, dbus)
+              "/home",                       # user home dirs (configs, venvs)
+              os.path.expanduser("~"),       # current user's home specifically
+              "/usr/local",                  # locally installed packages
+              "/usr/share",                  # shared data (locale, mime, etc.)
+              "/proc",                       # /proc (already mostly covered but be sure)
+              ]:
+        _allow_if_new(p, "common runtime")
+
+
 def _add_landlock_rule(ruleset_fd: int, path: str, access: int):
+    """Add a Landlock path_beneath rule. Automatically masks access bits
+    to only include file-applicable bits for non-directory paths, since
+    Landlock rejects directory-only bits (MAKE_DIR, REMOVE_DIR, etc.)
+    when applied to files."""
+    # Bits that apply to files (not directories)
+    FILE_BITS = (LANDLOCK_ACCESS_FS_EXECUTE |
+                 LANDLOCK_ACCESS_FS_WRITE |
+                 LANDLOCK_ACCESS_FS_READ_FILE |
+                 LANDLOCK_ACCESS_FS_TRUNCATE)
+
     try:
         fd = os.open(path, os.O_PATH | os.O_CLOEXEC)
-    except OSError:
+    except OSError as e:
+        log.debug(f"Landlock: can't open {path}: {e}")
         return
+
     try:
+        st = os.fstat(fd)
+        import stat as stat_mod
+        if not stat_mod.S_ISDIR(st.st_mode):
+            # Non-directory: mask to file-only bits
+            access = access & FILE_BITS
+            if access == 0:
+                log.debug(f"Landlock: no applicable bits for file {path}, skipping")
+                return
+
         beneath = LandlockPathBeneathAttr()
         beneath.allowed_access = access
         beneath.parent_fd = fd
-        syscall_raw(SYS_landlock_add_rule, ruleset_fd,
+        ret, errno = syscall_raw(SYS_landlock_add_rule, ruleset_fd,
                 LANDLOCK_RULE_PATH_BENEATH, ctypes.byref(beneath), 0)
+        if ret < 0:
+            log.debug(f"Landlock: add_rule for {path} failed: errno={errno}")
     finally:
         os.close(fd)
 
@@ -325,19 +464,23 @@ def _bpf(code, k, jt=0, jf=0):
     return struct.pack("HBBI", code, jt, jf, k)
 
 def build_seccomp_filter():
-    """BPF filter: USER_NOTIF for connect/sendto/sendmsg/socket, ALLOW rest."""
+    """BPF filter: USER_NOTIF for connect/sendto/socket, ALLOW rest.
+    
+    NOTE: sendmsg is intentionally NOT filtered. We need sendmsg for
+    SCM_RIGHTS fd passing during setup, and programs rarely use sendmsg
+    with a destination address (they use connect+send or sendto instead).
+    """
     AUDIT_ARCH_X86_64 = 0xC000003E
     insns = b""
     # Load arch
     insns += _bpf(BPF_LD | BPF_W | BPF_ABS, 4)
     # Check arch — skip to allow if wrong
-    insns += _bpf(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 0, 6)
+    insns += _bpf(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 0, 5)
     # Load syscall nr
     insns += _bpf(BPF_LD | BPF_W | BPF_ABS, 0)
     # Check each target syscall
-    insns += _bpf(BPF_JMP | BPF_JEQ | BPF_K, NR_CONNECT, 4, 0)
-    insns += _bpf(BPF_JMP | BPF_JEQ | BPF_K, NR_SENDTO, 3, 0)
-    insns += _bpf(BPF_JMP | BPF_JEQ | BPF_K, NR_SENDMSG, 2, 0)
+    insns += _bpf(BPF_JMP | BPF_JEQ | BPF_K, NR_CONNECT, 3, 0)
+    insns += _bpf(BPF_JMP | BPF_JEQ | BPF_K, NR_SENDTO, 2, 0)
     insns += _bpf(BPF_JMP | BPF_JEQ | BPF_K, NR_SOCKET, 1, 0)
     # Default: allow
     insns += _bpf(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)
@@ -347,23 +490,65 @@ def build_seccomp_filter():
 
 
 class SockFprog(ctypes.Structure):
-    _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_char_p)]
+    # CRITICAL: filter must be c_void_p, NOT c_char_p.
+    # c_char_p treats the value as a null-terminated C string and truncates
+    # at the first 0x00 byte. BPF instructions contain null bytes everywhere.
+    _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
 
 
 def install_seccomp_filter() -> int:
     """Install seccomp filter, return notify fd."""
     insns = build_seccomp_filter()
-    prog = SockFprog()
-    prog.len = len(insns) // 8
-    prog.filter = insns
+    n_insns = len(insns) // 8
 
-    libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)
+    log.debug(f"BPF program: {n_insns} instructions, {len(insns)} bytes")
+
+    # Create a ctypes buffer from the raw bytes (preserves null bytes)
+    insns_buf = ctypes.create_string_buffer(insns, len(insns))
+
+    prog = SockFprog()
+    prog.len = n_insns
+    prog.filter = ctypes.cast(insns_buf, ctypes.c_void_p).value
+
+    ret = libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)
+    log.debug(f"prctl(NO_NEW_PRIVS) = {ret}")
+    
     fd, errno = syscall_raw(SYS_seccomp, SECCOMP_SET_MODE_FILTER,
                         SECCOMP_FILTER_FLAG_NEW_LISTENER,
                         ctypes.byref(prog))
     if fd < 0:
         log.error(f"seccomp filter install failed: errno={errno}")
+        # Common errors:
+        # EINVAL (22) = bad BPF program or flags
+        # ENOSYS (38) = seccomp not supported
+        # EACCES (13) = no NO_NEW_PRIVS
+        # EBUSY (16) = listener already exists for this filter
+        if errno == 22:
+            log.error("EINVAL — likely bad BPF program or unsupported flags")
+        elif errno == 38:
+            log.error("ENOSYS — seccomp not available")
+        elif errno == 13:
+            log.error("EACCES — NO_NEW_PRIVS not set")
         return -1
+    
+    log.debug(f"seccomp filter installed: notify_fd={fd}")
+    
+    # Verify: check that we can read /proc/self/status for Seccomp line
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("Seccomp:"):
+                    mode = line.strip().split()[-1]
+                    log.debug(f"/proc/self/status Seccomp: {mode}")
+                    # 0=disabled, 1=strict, 2=filter
+                    if mode != "2":
+                        log.warning(f"Seccomp mode is {mode}, expected 2 (filter)")
+                    break
+                if line.startswith("Seccomp_filters:"):
+                    log.debug(f"/proc/self/status {line.strip()}")
+    except Exception:
+        pass
+    
     return fd
 
 
@@ -583,17 +768,25 @@ def run_notify_loop(notify_fd: int, config: dict, cache: SessionCache):
 
     prompt_fn = prompt_gui if prompt_mode == "gui" else prompt_tui
 
+    log.debug(f"Entering notification loop on fd={notify_fd}")
+
     while True:
         buf = bytearray(SIZEOF_NOTIF)
         try:
             fcntl.ioctl(notify_fd, IOCTL_RECV, buf)
-        except OSError:
+        except OSError as e:
+            log.debug(f"ioctl RECV ended: {e}")
             break
 
         notif_id = struct.unpack_from("Q", buf, 0)[0]
         pid = struct.unpack_from("I", buf, 8)[0]
         nr = struct.unpack_from("i", buf, 16)[0]
         args = struct.unpack_from("6Q", buf, 32)
+
+        syscall_name = {NR_SOCKET: "socket", NR_CONNECT: "connect",
+                        NR_SENDTO: "sendto", NR_SENDMSG: "sendmsg"}.get(nr, f"nr_{nr}")
+        log.debug(f"Notification: pid={pid} syscall={syscall_name}({nr})"
+                  f" id={notif_id}")
 
         action = "allow"
         addr_info = None
@@ -687,7 +880,9 @@ def run_notify_loop(notify_fd: int, config: dict, cache: SessionCache):
 
         try:
             fcntl.ioctl(notify_fd, IOCTL_SEND, resp)
-        except OSError:
+            log.debug(f"Responded: {action} for id={notif_id}")
+        except OSError as e:
+            log.debug(f"ioctl SEND failed: {e}")
             continue
 
     log.info(f"Log: {log_file}")
@@ -707,8 +902,21 @@ def _save_net_rule(profile_path: str, host: str, port: int, action: str):
 
 
 # ---------------------------------------------------------------------------
-# fd passing (kept as utility — not used in main flow since sendmsg is filtered)
+# fd passing via SCM_RIGHTS (sendmsg is NOT in our seccomp filter)
 # ---------------------------------------------------------------------------
+
+def send_fd(sock, fd):
+    """Send a file descriptor over a unix socket via SCM_RIGHTS."""
+    sock.sendmsg([b"x"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
+                           struct.pack("i", fd))])
+
+def recv_fd(sock) -> int:
+    """Receive a file descriptor via SCM_RIGHTS."""
+    msg, anc, _, _ = sock.recvmsg(1, socket.CMSG_LEN(struct.calcsize("i")))
+    for level, typ, data in anc:
+        if level == socket.SOL_SOCKET and typ == socket.SCM_RIGHTS:
+            return struct.unpack("i", data)[0]
+    raise RuntimeError("No fd received via SCM_RIGHTS")
 
 
 # ---------------------------------------------------------------------------
@@ -763,18 +971,15 @@ def main():
 
     # --- Fork ---
     cache = SessionCache()
-    #parent_sock, child_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
-    # Use os.pipe(), NOT socketpair. Python's socket.send/recv use sendto()
-    # (syscall 44) which our seccomp filter intercepts. os.read/os.write
-    # use syscalls 0/1 which are NOT filtered.
-    child_to_parent_r, child_to_parent_w = os.pipe()
-    parent_to_child_r, parent_to_child_w = os.pipe()
+    # socketpair for SCM_RIGHTS fd passing.
+    # sendmsg is intentionally NOT in our seccomp filter, so this works
+    # even after seccomp is installed in the child.
+    parent_sock, child_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
 
     pid = os.fork()
     if pid == 0:
         # CHILD
-        os.close(child_to_parent_r)
-        os.close(parent_to_child_w)
+        parent_sock.close()
 
         # Drop root if we had it
         target_uid = int(os.environ.get("SUDO_UID", os.getuid()))
@@ -789,102 +994,64 @@ def main():
 
         # 1. Landlock (fs restrictions)
         log.debug("Child: applying Landlock...")
-        setup_landlock(fs_config.get("rules", []), overlay_merged)
+        setup_landlock(fs_config.get("rules", []), overlay_merged,
+                      command_path=command[0], cwd=os.getcwd())
 
         # 2. Install seccomp filter — returns the notify fd.
-        #    After this, connect/sendto/sendmsg/socket are all intercepted.
-        #    We use os.write() on a pipe (syscall 1, not filtered) to send
-        #    the fd number to the parent, which uses pidfd_getfd() to dup it.
+        #    After this, connect/sendto/socket are intercepted.
+        #    sendmsg is NOT filtered, so we can use SCM_RIGHTS to pass
+        #    the notify fd to the parent.
         log.debug("Child: installing seccomp filter...")
         notify_fd = install_seccomp_filter()
         if notify_fd < 0:
-            os.write(child_to_parent_w, b"\x00")
             log.error("seccomp filter install failed — aborting")
+            child_sock.close()
             sys.exit(1)
 
         log.debug(f"Child: seccomp installed, notify_fd={notify_fd}")
 
-        # Send fd number via os.write (NOT socket.send — sendto is filtered)
-        fd_bytes = struct.pack("i", notify_fd)
-        os.write(child_to_parent_w, fd_bytes)
-        log.debug("Child: sent notify_fd number, waiting for parent ack...")
+        # Diagnostic: verify seccomp status
+        try:
+            with open("/proc/self/status") as f:
+                for line in f:
+                    if "eccomp" in line:
+                        log.debug(f"Child /proc/self/status: {line.strip()}")
+        except Exception as e:
+            log.debug(f"Child: can't read /proc/self/status: {e}")
 
-        # Wait for parent to confirm it has duplicated the fd
-        ack = os.read(parent_to_child_r, 1)
+        # 3. Send notify fd to parent via SCM_RIGHTS
+        send_fd(child_sock, notify_fd)
+        log.debug("Child: sent notify_fd via SCM_RIGHTS, waiting for ack...")
+
+        # 4. Wait for parent ack
+        ack = child_sock.recv(1)
         log.debug(f"Child: parent acknowledged (ack={ack!r})")
 
         os.close(notify_fd)
-        os.close(child_to_parent_w)
-        os.close(parent_to_child_r)
+        child_sock.close()
 
-        # 3. Exec the target
+        # 5. Exec the target
         log.debug(f"Child: exec {command}")
         os.execvp(command[0], command)
         sys.exit(127)
 
     else:
         # PARENT (supervisor)
-        os.close(child_to_parent_w)
-        os.close(parent_to_child_r)
+        child_sock.close()
 
         log.info(f"Supervising PID {pid}: {' '.join(command)}")
 
-        # Receive the notify fd number from child (via pipe, not socket)
+        # Receive the seccomp notify fd via SCM_RIGHTS
         try:
-            fd_bytes = os.read(child_to_parent_r, 4)
-            os.close(child_to_parent_r)
+            notify_fd = recv_fd(parent_sock)
+            log.debug(f"Parent: received notify_fd={notify_fd}")
 
-            if len(fd_bytes) < 4:
-                # Child sent failure byte or died
-                log.error("Child failed during setup")
-                os.waitpid(pid, 0)
-                sys.exit(1)
-
-            child_notify_fd = struct.unpack("i", fd_bytes)[0]
-            log.debug(f"Parent: child's notify_fd={child_notify_fd}")
-
-            # Use pidfd_getfd to duplicate the fd from the child process
-            SYS_pidfd_open = 434
-            SYS_pidfd_getfd = 438
-
-            pidfd, errno = syscall_raw(SYS_pidfd_open, pid, 0)
-            if pidfd < 0:
-                log.error(f"pidfd_open failed: errno={errno}")
-                # Fallback: try /proc/pid/fd
-                proc_fd_path = f"/proc/{pid}/fd/{child_notify_fd}"
-                log.debug(f"Parent: trying fallback open of {proc_fd_path}")
-                try:
-                    notify_fd = os.open(proc_fd_path, os.O_RDWR)
-                except OSError as e:
-                    log.error(f"Fallback open failed: {e}")
-                    os.kill(pid, signal.SIGKILL)
-                    os.waitpid(pid, 0)
-                    sys.exit(1)
-            else:
-                notify_fd, errno = syscall_raw(SYS_pidfd_getfd, pidfd,
-                                               child_notify_fd, 0)
-                os.close(pidfd)
-                if notify_fd < 0:
-                    log.error(f"pidfd_getfd failed: errno={errno}")
-                    # Fallback
-                    proc_fd_path = f"/proc/{pid}/fd/{child_notify_fd}"
-                    log.debug(f"Parent: trying fallback open of {proc_fd_path}")
-                    try:
-                        notify_fd = os.open(proc_fd_path, os.O_RDWR)
-                    except OSError as e:
-                        log.error(f"Fallback open failed: {e}")
-                        os.kill(pid, signal.SIGKILL)
-                        os.waitpid(pid, 0)
-                        sys.exit(1)
-
-            log.debug(f"Parent: got notify_fd={notify_fd}")
-
-            # Ack to child that we have the fd
-            os.write(parent_to_child_w, b"\x01")
-            os.close(parent_to_child_w)
+            # Ack to child
+            parent_sock.sendall(b"\x01")
+            parent_sock.close()
 
         except Exception as e:
-            log.error(f"Failed to get notify fd: {e}")
+            log.error(f"Failed to receive notify fd: {e}")
             import traceback
             traceback.print_exc()
             os.kill(pid, signal.SIGKILL)
