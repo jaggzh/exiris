@@ -48,6 +48,8 @@ Test output confirming cross-exec notification delivery:
 
 ## What doesn't work yet
 
+**MOST** Network interception and prompting for rules IS actually working right now, but see Known issues and gaps below.
+
 **Network interception in sb-supervisor** — seccomp-notify works in isolation (standalone tests pass), but the full sb-supervisor does not receive notifications from the sandboxed process. The child runs freely and exits before the supervisor's `ioctl(RECV)` returns anything (it gets ENOENT = child already exited, no pending notifications).
 
 The isolated tests prove the kernel mechanism is sound. The remaining bug is in how sb-supervisor specifically sets up the filter or notify loop — likely a subtle difference from the working tests (interaction with Landlock setup, fork/exec ordering, or the combined BPF filter targeting multiple syscalls vs the test's single-syscall filter). This is the primary blocker.
