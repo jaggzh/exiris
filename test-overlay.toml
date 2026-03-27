@@ -1,4 +1,4 @@
-# sb profile: test-overlay
+# exiris profile: test-overlay
 # Overlay mode — all writes captured, nothing touches the real fs
 
 [match]

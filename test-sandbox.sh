@@ -3,9 +3,9 @@
 #
 # Run with different profiles to test behavior:
 #
-#   sb -p test-sandbox --tui ./test-sandbox.sh           # interactive prompts
-#   sb -p test-sandbox --log-only ./test-sandbox.sh # deny+log, no prompts
-#   sb -p test-overlay --tui ./test-sandbox.sh            # overlay write capture
+#   ei -p test-sandbox ./test-sandbox.sh           # interactive prompts
+#   ei -p test-sandbox --log-only ./test-sandbox.sh # deny+log, no prompts
+#   ei -p test-overlay ./test-sandbox.sh            # overlay write capture
 
 set -u
 pass=0; fail=0; info=0
@@ -24,7 +24,7 @@ check() {
 note() { echo "  ? $1"; ((info++)); }
 
 echo "════════════════════════════════════════"
-echo " sb sandbox test — $(date)"
+echo " exiris sandbox test — $(date)"
 echo "════════════════════════════════════════"
 
 # ── Filesystem ──────────────────────────────

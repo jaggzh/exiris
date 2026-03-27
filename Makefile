@@ -1,8 +1,8 @@
 vi:
 	vi \
 		Makefile \
-		sb \
-		sb-supervisor \
+		ei \
+		ei-supervisor \
 		test-sandbox.sh \
 
 # ^ leave blank line

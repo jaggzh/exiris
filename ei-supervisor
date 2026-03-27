@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-sb-supervisor: Sandbox enforcement engine.
+ei-supervisor: Sandbox enforcement engine.
 
 1. Sets up OverlayFS for write capture (if enabled; needs root, then drops)
 2. Applies Landlock for filesystem read/deny enforcement
@@ -29,7 +29,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-log = logging.getLogger("sb")
+log = logging.getLogger("ei")
 
 # ---------------------------------------------------------------------------
 # libc
@@ -608,14 +608,112 @@ def parse_socket_args(pid: int, args: tuple) -> dict | None:
 # ---------------------------------------------------------------------------
 
 class SessionCache:
+    """Track all prompt decisions during a session.
+    
+    Stores both the active cache (for session-level rules) and
+    a full history of all decisions (for writing -runtime.toml after exit).
+    """
     def __init__(self):
-        self._net = {}  # (host, port) -> "allow"|"deny"
+        self._net = {}  # (host, port) -> "allow"|"deny" (session cache)
+        self._history = []  # all decisions: [{host, port, action, persist, ...}]
 
     def check_net(self, host: str, port: int) -> str | None:
         return self._net.get((host, port)) or self._net.get((host, 0))
 
     def add_net(self, host: str, port: int, action: str):
         self._net[(host, port)] = action
+
+    def record(self, host: str, port: int, action: str, persist: str,
+               syscall: str, pid: int, rdns: str = ""):
+        """Record a prompt decision for later persistence."""
+        self._history.append({
+            "host": host, "port": port, "action": action,
+            "persist": persist, "syscall": syscall, "pid": pid,
+            "rdns": rdns,
+            "time": datetime.now().isoformat(),
+        })
+
+    def get_history(self) -> list[dict]:
+        return self._history
+
+    def write_runtime_toml(self, profile_path: str | None):
+        """Write all decisions to {profile}-runtime.toml after session ends.
+        
+        Stored rules are active (uncommented).
+        Session/once rules are commented out for reference.
+        """
+        if not profile_path or not self._history:
+            return
+
+        profile_p = Path(profile_path)
+        runtime_path = profile_p.parent / f"{profile_p.stem}-runtime.toml"
+
+        lines = []
+        lines.append(f"# exiris runtime rules — session {datetime.now().isoformat()}")
+        lines.append(f"# Profile: {profile_p.name}")
+        lines.append(f"# Review with: ei review {profile_p.stem}")
+        lines.append(f"# Total decisions: {len(self._history)}")
+        lines.append("")
+
+        stored = [d for d in self._history if d["persist"] == "store"]
+        session = [d for d in self._history if d["persist"] == "session"]
+        once = [d for d in self._history if d["persist"] == "once"]
+
+        if stored:
+            lines.append("# ── Stored rules (active on next run) ──")
+            lines.append("")
+            for d in stored:
+                lines.append("[[network.rules]]")
+                lines.append(f'host = "{d["host"]}"')
+                if d["port"]:
+                    lines.append(f'port = {d["port"]}')
+                lines.append(f'action = "{d["action"]}"')
+                comment = f'# {d["time"]} — {d["syscall"]} PID {d["pid"]}'
+                if d.get("rdns"):
+                    comment += f' ({d["rdns"]})'
+                lines.append(comment)
+                lines.append("")
+
+        if session:
+            lines.append("# ── Session-only decisions (commented out) ──")
+            lines.append("")
+            for d in session:
+                lines.append("# [[network.rules]]")
+                lines.append(f'# host = "{d["host"]}"')
+                if d["port"]:
+                    lines.append(f'# port = {d["port"]}')
+                lines.append(f'# action = "{d["action"]}"')
+                comment = f'# {d["time"]} — {d["syscall"]} PID {d["pid"]}'
+                if d.get("rdns"):
+                    comment += f' ({d["rdns"]})'
+                lines.append(comment)
+                lines.append("")
+
+        if once:
+            lines.append("# ── One-time decisions (commented out) ──")
+            lines.append("")
+            for d in once:
+                lines.append("# [[network.rules]]")
+                lines.append(f'# host = "{d["host"]}"')
+                if d["port"]:
+                    lines.append(f'# port = {d["port"]}')
+                lines.append(f'# action = "{d["action"]}"')
+                comment = f'# {d["time"]} — {d["syscall"]} PID {d["pid"]}'
+                if d.get("rdns"):
+                    comment += f' ({d["rdns"]})'
+                lines.append(comment)
+                lines.append("")
+
+        if not any([stored, session, once]):
+            return
+
+        try:
+            runtime_path.write_text("\n".join(lines) + "\n")
+            log.info(f"Runtime rules written: {runtime_path}")
+            log.info(f"  {len(stored)} stored, {len(session)} session, "
+                     f"{len(once)} once")
+        except Exception as e:
+            log.error(f"Could not write runtime rules: {e}")
 
 
 def check_net_rules(rules: list[dict], host: str, port: int) -> str | None:
@@ -653,7 +751,7 @@ def prompt_gui(host: str, port: int, pid: int, detail: str) -> tuple[str, str]:
                     "yad", "--title", title, "--text", text,
                     "--form",
                     "--field=Action:CB", "Deny!Allow",
-                    "--field=Duration:CB", "Once!Session!Forever",
+                    "--field=Duration:CB", "Once!Session!Store (save)",
                     "--button=OK:0", "--button=Cancel:1",
                     "--width=450", "--center",
                 ], capture_output=True, text=True, timeout=300)
@@ -661,7 +759,7 @@ def prompt_gui(host: str, port: int, pid: int, detail: str) -> tuple[str, str]:
                     return ("deny", "once")
                 parts = r.stdout.strip().split("|")
                 action = "allow" if parts[0].lower() == "allow" else "deny"
-                dur_map = {"once": "once", "session": "session", "forever": "forever"}
+                dur_map = {"once": "once", "session": "session", "store": "store"}
                 persistence = dur_map.get(parts[1].lower().strip(), "once")
                 return (action, persistence)
             except Exception:
@@ -695,9 +793,9 @@ def prompt_tui(host: str, port: int, pid: int, detail: str) -> tuple[str, str]:
     print(f" {detail}", file=sys.stderr)
     print(f" Destination: {host}:{port}{rdns}", file=sys.stderr)
     print(f"{'='*60}", file=sys.stderr)
-    print(f" [a] Allow once       [A] Allow session    [f] Allow forever (store)",
+    print(f" [a] Allow once    [A] Allow session    [S] Allow store",
           file=sys.stderr)
-    print(f" [d/ENTER] Deny once  [D] Deny session     [F] Deny forever (store)",
+    print(f" [d] Deny once     [D] Deny session     [Enter] Deny once",
           file=sys.stderr)
     print(f"{'='*60}", file=sys.stderr)
 
@@ -708,9 +806,9 @@ def prompt_tui(host: str, port: int, pid: int, detail: str) -> tuple[str, str]:
 
     return {
         "a": ("allow", "once"), "A": ("allow", "session"),
-        "f": ("allow", "forever"),
+        "S": ("allow", "store"),
         "d": ("deny", "once"), "D": ("deny", "session"),
-        "F": ("deny", "forever"),
+        "": ("deny", "once"),
     }.get(c, ("deny", "once"))
 
 
@@ -764,7 +862,8 @@ def run_notify_loop(notify_fd: int, config: dict, cache: SessionCache):
     profile_path = config.get("profile_path")
     log_dir = config.get("log_dir", "/tmp")
 
-    log_file = Path(log_dir) / f"sb-{os.getpid()}-{int(time.time())}.jsonl"
+    profile_name = config.get("profile_name", "default")
+    log_file = Path(log_dir) / f"ei-{profile_name}-{int(time.time())}.jsonl"
 
     prompt_fn = prompt_gui if prompt_mode == "gui" else prompt_tui
 
@@ -797,11 +896,12 @@ def run_notify_loop(notify_fd: int, config: dict, cache: SessionCache):
             if sock_info and sock_info.get("is_raw"):
                 detail = f"socket(RAW, proto={sock_info['protocol']})"
                 log.warning(f"PID {pid}: RAW socket attempt — {detail}")
-                # Prompt for raw sockets
                 if default == "prompt":
                     action, persist = prompt_fn("RAW_SOCKET", 0, pid, detail)
-                    if persist in ("session", "forever"):
+                    if persist in ("session", "store"):
                         cache.add_net("RAW_SOCKET", 0, action)
+                    cache.record("RAW_SOCKET", 0, action, persist,
+                                 detail, pid)
                 elif default in ("deny", "log-and-deny"):
                     action = "deny"
                 else:
@@ -841,10 +941,16 @@ def run_notify_loop(notify_fd: int, config: dict, cache: SessionCache):
                         action = cached
                     elif default == "prompt":
                         action, persist = prompt_fn(host, port, pid, detail)
-                        if persist in ("session", "forever"):
+                        if persist in ("session", "store"):
                             cache.add_net(host, port, action)
-                        if persist == "forever" and profile_path:
-                            _save_net_rule(profile_path, host, port, action)
+                        # Try reverse DNS for the record
+                        rdns = ""
+                        try:
+                            rdns = socket.gethostbyaddr(host)[0]
+                        except Exception:
+                            pass
+                        cache.record(host, port, action, persist,
+                                     detail, pid, rdns=rdns)
                     elif default in ("deny", "log-and-deny"):
                         action = "deny"
                     elif default in ("allow", "log-and-allow"):
@@ -888,18 +994,6 @@ def run_notify_loop(notify_fd: int, config: dict, cache: SessionCache):
     log.info(f"Log: {log_file}")
 
 
-def _save_net_rule(profile_path: str, host: str, port: int, action: str):
-    entry = (f'\n[[network.rules]]\n'
-             f'host = "{host}"\n'
-             f'port = {port}\n'
-             f'action = "{action}"\n')
-    try:
-        with open(profile_path, "a") as f:
-            f.write(entry)
-        log.info(f"Saved to profile: {action} {host}:{port}")
-    except Exception as e:
-        log.warning(f"Could not save: {e}")
-
 
 # ---------------------------------------------------------------------------
 # fd passing via SCM_RIGHTS (sendmsg is NOT in our seccomp filter)
@@ -929,7 +1023,7 @@ def main():
     args = parser.parse_args()
     config = json.loads(args.config)
 
-    logging.basicConfig(level=logging.DEBUG, format="[sb] %(levelname)s %(message)s",
+    logging.basicConfig(level=logging.DEBUG, format="[ei] %(levelname)s %(message)s",
                         stream=sys.stderr)
 
     command = config["command"]
@@ -953,7 +1047,7 @@ def main():
                         "attempting sudo for mount only")
             # Re-exec self with sudo? For now, warn and skip.
             log.warning("Overlay disabled (run sb with sudo, or use "
-                        "sb-overlay-helper suid)")
+                        "ei-overlay-helper suid)")
             overlay_enabled = False
         else:
             profile_name = Path(config.get("profile_path", "unknown")).stem
@@ -1084,11 +1178,17 @@ def main():
         except ChildProcessError:
             exit_code = 0
 
+        # --- Post-exit: write runtime rules ---
+        history = cache.get_history()
+        if history:
+            log.info(f"Session decisions: {len(history)} total")
+            cache.write_runtime_toml(config.get("profile_path"))
+
         # --- Post-exit: overlay report ---
         if overlay:
             writes = overlay.list_writes()
             if writes:
-                print(f"\n[sb] Overlay captured {len(writes)} write(s):",
+                print(f"\n[ei] Overlay captured {len(writes)} write(s):",
                       file=sys.stderr)
                 for w in writes[:20]:
                     print(f"  {w}", file=sys.stderr)
@@ -1100,7 +1200,7 @@ def main():
                     overlay.commit()
                 elif commit_mode == "ask":
                     try:
-                        resp = input("\n[sb] Commit these writes to disk? [y/N] ")
+                        resp = input("\n[ei] Commit these writes to disk? [y/N] ")
                         if resp.strip().lower() == "y":
                             overlay.commit()
                         else:
@@ -1110,7 +1210,7 @@ def main():
                 else:
                     overlay.discard()
             else:
-                print("[sb] No filesystem writes captured.", file=sys.stderr)
+                print("[ei] No filesystem writes captured.", file=sys.stderr)
                 overlay.discard()
 
             overlay.teardown()
