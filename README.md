@@ -11,7 +11,7 @@ Existing tools each cover part of the problem but none cover the practical workf
 - **OpenSnitch** provides interactive network prompts (like Little Snitch for Linux), but rules are per-binary — useless when the binary is `python3` and you have dozens of unrelated Python projects.
 - **Firejail** offers sandboxing profiles, but it's config-file-driven with no interactive prompting. You write rules up front or get nothing.
 - **Bubblewrap/Flatpak** provide namespace isolation, but only for apps packaged in their format. Your cloned git project doesn't qualify.
-- **AppArmor/SELinux** can do per-binary policy, but writing profiles is a specialized skill and there's no interactive workflow.
+- **AppArmor/SELinux** can do per-binary policy, but writing profiles is a specialized skill and there's still no interactive workflow.
 - **Full containers (Docker, Podman)** work but impose real overhead: filesystem mapping, networking setup, GPU passthrough, permission juggling. It's not something you do casually for `pip install some-tool && some-tool --help`.
 
 `sb` fills this gap. It's a thin wrapper around Linux kernel security features (Landlock, seccomp user notification) that lets you run any program — installed or not, interpreted or compiled — with controlled filesystem and network access. No containers, no packaging, no root required for basic operation.
