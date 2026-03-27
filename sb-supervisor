@@ -695,9 +695,9 @@ def prompt_tui(host: str, port: int, pid: int, detail: str) -> tuple[str, str]:
     print(f" {detail}", file=sys.stderr)
     print(f" Destination: {host}:{port}{rdns}", file=sys.stderr)
     print(f"{'='*60}", file=sys.stderr)
-    print(f" [a] Allow once    [A] Allow session    [F] Allow forever",
+    print(f" [a] Allow once       [A] Allow session    [f] Allow forever (store)",
           file=sys.stderr)
-    print(f" [d] Deny once     [D] Deny session     [Enter] Deny once",
+    print(f" [d/ENTER] Deny once  [D] Deny session     [F] Deny forever (store)",
           file=sys.stderr)
     print(f"{'='*60}", file=sys.stderr)
 
@@ -708,9 +708,9 @@ def prompt_tui(host: str, port: int, pid: int, detail: str) -> tuple[str, str]:
 
     return {
         "a": ("allow", "once"), "A": ("allow", "session"),
-        "F": ("allow", "forever"),
+        "f": ("allow", "forever"),
         "d": ("deny", "once"), "D": ("deny", "session"),
-        "": ("deny", "once"),
+        "F": ("deny", "forever"),
     }.get(c, ("deny", "once"))
 
 
