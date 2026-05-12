@@ -29,6 +29,16 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+def a24fg(r,g,b):
+	return "\033[38;2;"+str(r)+";"+str(g)+";"+str(b)+"m"
+def a24bg(r,g,b):
+	return "\033[48;2;"+str(r)+";"+str(g)+";"+str(b)+"m"
+
+
+a_keybg=a24bg(0,0,60)
+a_key='\033[35;1m'
+a_rst='\033[m'
+
 log = logging.getLogger("ei")
 
 # ---------------------------------------------------------------------------
@@ -792,11 +802,33 @@ def prompt_tui(host: str, port: int, pid: int, detail: str) -> tuple[str, str]:
     print(f" sb: NETWORK ACCESS — PID {pid}", file=sys.stderr)
     print(f" {detail}", file=sys.stderr)
     print(f" Destination: {host}:{port}{rdns}", file=sys.stderr)
-    print(f"{'='*60}", file=sys.stderr)
-    print(f" [a] Allow once    [A] Allow session    [S] Allow store",
-          file=sys.stderr)
-    print(f" [d] Deny once     [D] Deny session     [Enter] Deny once",
-          file=sys.stderr)
+    print(f"{'='*60}", file=sys.stderr, end='')
+
+    def colorize_keychart(text, *, file=sys.stderr):
+        """
+        Replace [x] or [x/y] tokens with colorized equivalents.
+
+        Examples:
+          [a]          -> [<colored>a</colored>]
+          [d/Enter]    -> [<colored>d</colored>/<colored>Enter</colored>]
+        """
+
+        def repl(match):
+            content = match.group(1)  # e.g. "a" or "d/Enter"
+            parts = [part.strip() for part in content.split("/")]
+
+            colored = "/".join(f"{a_key}{part}{a_rst}{a_keybg}" for part in parts)
+            return f"[{colored}]"
+
+        result = re.sub(r"\[([^\]]+)\]", repl, text)
+        result = a_keybg + result + a_rst
+        print(result, file=file, end="") # nl up to caller; if result.endswith("\n") else "\n")
+
+    colorize_keychart(f"""
+ [a] Allow once       [A] Allow session  [s] Allow & store (files)
+ [d/Enter] Deny once  [D] Deny session   [f] Deny & store (files)""",
+                      file=sys.stderr)
+    print('')
     print(f"{'='*60}", file=sys.stderr)
 
     try:
@@ -806,8 +838,9 @@ def prompt_tui(host: str, port: int, pid: int, detail: str) -> tuple[str, str]:
 
     return {
         "a": ("allow", "once"), "A": ("allow", "session"),
-        "S": ("allow", "store"),
+        "s": ("allow", "store"),
         "d": ("deny", "once"), "D": ("deny", "session"),
+        "f": ("deny", "store"),
         "": ("deny", "once"),
     }.get(c, ("deny", "once"))
 
